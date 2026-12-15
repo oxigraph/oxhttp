@@ -1,8 +1,10 @@
 mod decoder;
 mod encoder;
+mod stream;
 
-pub use decoder::{decode_request_body, decode_request_headers, decode_response};
+pub use decoder::{decode_request_body, decode_request_headers, decode_response, ReceivedBody};
 pub use encoder::{encode_request, encode_response};
+pub(super) use stream::ConnectionReader;
 
 /// Capacity for buffers.
 ///

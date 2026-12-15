@@ -3,11 +3,16 @@ use crate::model::header::{
     CONNECTION, CONTENT_LENGTH, DATE, EXPECT, HOST, ORIGIN, TE, TRAILER, TRANSFER_ENCODING,
     UPGRADE, VIA,
 };
-use crate::model::{Body, HeaderMap, HeaderName, Method, Request, Response, StatusCode, Version};
+use crate::model::{
+    BodyFraming, BodySource, HeaderMap, HeaderName, Method, Request, Response, StatusCode, Version,
+};
 use crate::utils::invalid_input_error;
-use std::io::{copy, Read, Result, Write};
+use std::io::{copy, Error, ErrorKind, Read, Result, Write};
 
-pub fn encode_request<W: Write>(request: &mut Request<Body>, mut writer: W) -> Result<W> {
+pub fn encode_request<W: Write>(
+    request: &mut Request<impl BodySource>,
+    mut writer: W,
+) -> Result<W> {
     if request
         .uri()
         .authority()
@@ -56,7 +61,10 @@ pub fn encode_request<W: Write>(request: &mut Request<Body>, mut writer: W) -> R
     Ok(writer)
 }
 
-pub fn encode_response<W: Write>(response: &mut Response<Body>, mut writer: W) -> Result<W> {
+pub fn encode_response<W: Write>(
+    response: &mut Response<impl BodySource>,
+    mut writer: W,
+) -> Result<W> {
     let status = response.status();
     let version_str = serialize_version(response.version())?;
     write!(&mut writer, "{version_str} {status}\r\n")?;
@@ -77,12 +85,20 @@ fn encode_headers(headers: &HeaderMap, writer: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn encode_body(body: &mut Body, writer: &mut impl Write, must_include_body: bool) -> Result<()> {
-    if let Some(length) = body.len() {
+fn encode_body(
+    body: &mut impl BodySource,
+    writer: &mut impl Write,
+    must_include_body: bool,
+) -> Result<()> {
+    if let BodyFraming::Fixed(length) = body.framing() {
         if must_include_body || length > 0 {
             write!(writer, "content-length: {length}\r\n\r\n")?;
-            if length > 0 {
-                copy(body, writer)?;
+            let copied = copy(&mut body.take(length), writer)?;
+            if copied != length {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    format!("Expected {length} body bytes, read {copied}"),
+                ));
             }
         } else {
             write!(writer, "\r\n")?;
@@ -108,7 +124,10 @@ fn encode_body(body: &mut Body, writer: &mut impl Write, must_include_body: bool
                 write!(writer, "\r\n")?;
             }
         }
-        if let Some(trailers) = body.trailers() {
+        let BodyFraming::Chunked { trailers } = body.framing() else {
+            return Err(invalid_input_error("Body framing changed during encoding"));
+        };
+        if let Some(trailers) = trailers {
             encode_headers(trailers, writer)?;
         }
         write!(writer, "\r\n")?;
@@ -162,7 +181,8 @@ fn serialize_version(version: Version) -> Result<&'static str> {
 mod tests {
     use super::*;
     use crate::model::header::{ACCEPT, CONTENT_LANGUAGE};
-    use crate::model::{ChunkedTransferPayload, HeaderMap, HeaderValue};
+    use crate::model::HeaderValue;
+    use std::io::empty;
     use std::str;
 
     #[test]
@@ -171,7 +191,7 @@ mod tests {
         assert!(encode_request(
             &mut Request::builder()
                 .uri("http://foo@example.com/")
-                .body(Body::empty())
+                .body(empty())
                 .unwrap(),
             &mut buffer
         )
@@ -179,7 +199,7 @@ mod tests {
         assert!(encode_request(
             &mut Request::builder()
                 .uri("http://foo:bar@example.com/")
-                .body(Body::empty())
+                .body(empty())
                 .unwrap(),
             &mut buffer
         )
@@ -191,7 +211,7 @@ mod tests {
         let mut request = Request::builder()
             .uri("http://example.com:81/foo/bar?query#fragment")
             .header(ACCEPT, "application/json")
-            .body(Body::empty())
+            .body(empty())
             .unwrap();
         let buffer = encode_request(&mut request, Vec::new())?;
         assert_eq!(
@@ -203,11 +223,13 @@ mod tests {
 
     #[test]
     fn encode_post_request() -> Result<()> {
+        let mut body = std::io::Cursor::new(b"skiptestbodybody");
+        body.set_position(4);
         let mut request = Request::builder()
             .method(Method::POST)
             .uri("http://example.com/foo/bar?query#fragment")
             .header(ACCEPT, "application/json")
-            .body(Body::from("testbodybody"))
+            .body(body)
             .unwrap();
         let buffer = encode_request(&mut request, Vec::new())?;
         assert_eq!(
@@ -222,7 +244,7 @@ mod tests {
         let mut request = Request::builder()
             .method(Method::POST)
             .uri("http://example.com/foo/bar?query#fragment")
-            .body(Body::empty())
+            .body(empty())
             .unwrap();
         let buffer = encode_request(&mut request, Vec::new())?;
         assert_eq!(
@@ -240,10 +262,10 @@ mod tests {
         let mut request = Request::builder()
             .method(Method::POST)
             .uri("http://example.com/foo/bar?query#fragment")
-            .body(Body::from_chunked_transfer_payload(SimpleTrailers {
+            .body(SimpleTrailers {
                 read: b"testbodybody".as_slice(),
                 trailers,
-            }))
+            })
             .unwrap();
         let buffer = encode_request(&mut request, Vec::new())?;
         assert_eq!(
@@ -257,7 +279,7 @@ mod tests {
     fn encode_response_ok() -> Result<()> {
         let mut response = Response::builder()
             .header(ACCEPT, "application/json")
-            .body(Body::from("test test2"))
+            .body(b"test test2".as_slice())
             .unwrap();
         let buffer = encode_response(&mut response, Vec::new())?;
         assert_eq!(
@@ -271,7 +293,7 @@ mod tests {
     fn encode_response_not_found() -> Result<()> {
         let mut response = Response::builder()
             .status(StatusCode::NOT_FOUND)
-            .body(Body::empty())
+            .body(empty())
             .unwrap();
         let buffer = encode_response(&mut response, Vec::new())?;
         assert_eq!(
@@ -283,7 +305,7 @@ mod tests {
 
     #[test]
     fn encode_response_custom_code() -> Result<()> {
-        let mut response = Response::builder().status(499).body(Body::empty()).unwrap();
+        let mut response = Response::builder().status(499).body(empty()).unwrap();
         let buffer = encode_response(&mut response, Vec::new())?;
         assert_eq!(
             str::from_utf8(&buffer).unwrap(),
@@ -298,7 +320,7 @@ mod tests {
             &mut Request::builder()
                 .uri("http://foo:bar@example.com/")
                 .version(Version::HTTP_2)
-                .body(Body::empty())
+                .body(empty())
                 .unwrap(),
             &mut Vec::new()
         )
@@ -306,7 +328,7 @@ mod tests {
         assert!(encode_response(
             &mut Response::builder()
                 .version(Version::HTTP_2)
-                .body(Body::empty())
+                .body(empty())
                 .unwrap(),
             &mut Vec::new()
         )
@@ -324,9 +346,11 @@ mod tests {
         }
     }
 
-    impl ChunkedTransferPayload for SimpleTrailers {
-        fn trailers(&self) -> Option<&HeaderMap> {
-            Some(&self.trailers)
+    impl BodySource for SimpleTrailers {
+        fn framing(&self) -> BodyFraming<'_> {
+            BodyFraming::Chunked {
+                trailers: self.read.is_empty().then_some(&self.trailers),
+            }
         }
     }
 }

@@ -1,9 +1,10 @@
-use crate::io::{decode_request_body, decode_request_headers, encode_response, BUFFER_CAPACITY};
+use crate::io::{
+    decode_request_body, decode_request_headers, encode_response, ConnectionReader, BUFFER_CAPACITY,
+};
 use crate::model::header::{InvalidHeaderValue, CONNECTION, CONTENT_TYPE, EXPECT, SERVER};
-use crate::model::request::Builder as RequestBuilder;
-use crate::model::{Body, HeaderValue, Request, Response, StatusCode, Version};
+use crate::model::{BodySource, HeaderValue, ReceivedBody, Request, Response, StatusCode, Version};
 use std::fmt;
-use std::io::{copy, sink, BufReader, BufWriter, Error, ErrorKind, Result, Write};
+use std::io::{copy, sink, BufWriter, Cursor, Error, ErrorKind, Result, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
@@ -17,15 +18,15 @@ use std::time::Duration;
 /// ```no_run
 /// use std::net::{Ipv4Addr, Ipv6Addr};
 /// use oxhttp::Server;
-/// use oxhttp::model::{Body, Response, StatusCode};
+/// use oxhttp::model::{Response, StatusCode};
 /// use std::time::Duration;
 ///
 /// // Builds a new server that returns a 404 everywhere except for "/" where it returns the body 'home'
 /// let mut server = Server::new(|request| {
 ///     if request.uri().path() == "/" {
-///         Response::builder().body(Body::from("home")).unwrap()
+///         Response::builder().body(b"home".as_slice()).unwrap()
 ///     } else {
-///         Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap()
+///         Response::builder().status(StatusCode::NOT_FOUND).body(b"".as_slice()).unwrap()
 ///     }
 /// });
 /// // We bind the server to localhost on both IPv4 and v6
@@ -40,22 +41,28 @@ use std::time::Duration;
 /// ```
 #[allow(missing_copy_implementations)]
 pub struct Server {
-    #[allow(clippy::type_complexity)]
-    on_request: Arc<dyn Fn(&mut Request<Body>) -> Response<Body> + Send + Sync + 'static>,
+    serve_connection: Arc<ConnectionHandler>,
     socket_addrs: Vec<SocketAddr>,
     timeout: Option<Duration>,
     server: Option<HeaderValue>,
     max_num_thread: Option<usize>,
 }
 
+type ConnectionHandler =
+    dyn Fn(TcpStream, Option<Duration>, Option<&HeaderValue>) -> Result<()> + Send + Sync;
+
 impl Server {
-    /// Builds the server using the given `on_request` method that builds a `Response` from a given `Request`.
+    /// Builds a server that calls `on_request` for each request.
+    ///
+    /// The server reads each response body on the same thread that calls the handler.
     #[inline]
-    pub fn new(
-        on_request: impl Fn(&mut Request<Body>) -> Response<Body> + Send + Sync + 'static,
+    pub fn new<B: BodySource>(
+        on_request: impl Fn(&mut Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            on_request: Arc::new(on_request),
+            serve_connection: Arc::new(move |stream, timeout, server| {
+                accept_request(stream, &on_request, timeout, server)
+            }),
             socket_addrs: Vec::new(),
             timeout: None,
             server: None,
@@ -109,7 +116,7 @@ impl Server {
                     let listener = TcpListener::bind(listener_addr)?;
                     let thread_name = format!("{listener_addr}: listener thread of OxHTTP");
                     let thread_limit = thread_limit.clone();
-                    let on_request = Arc::clone(&self.on_request);
+                    let serve_connection = Arc::clone(&self.serve_connection);
                     let server = self.server.clone();
                     ThreadBuilder::new().name(thread_name).spawn(move || {
                         for stream in listener.incoming() {
@@ -127,12 +134,12 @@ impl Server {
                                     }
                                     let thread_name = format!("{peer_addr}: responding thread of OxHTTP");
                                     let thread_guard = thread_limit.as_ref().map(|s| s.lock());
-                                    let on_request = Arc::clone(&on_request);
+                                    let serve_connection = Arc::clone(&serve_connection);
                                     let server = server.clone();
                                     if let Err(error) = ThreadBuilder::new().name(thread_name).spawn(
                                         move || {
                                             if let Err(error) =
-                                                accept_request(stream, &*on_request, timeout, &server)
+                                                serve_connection(stream, timeout, server.as_ref())
                                             {
                                                 eprintln!(
                                                     "OxHTTP TCP error when writing response to {peer_addr}: {error}"
@@ -179,114 +186,82 @@ impl ListeningServer {
     }
 }
 
-fn accept_request(
+fn accept_request<B: BodySource>(
     mut stream: TcpStream,
-    on_request: &dyn Fn(&mut Request<Body>) -> Response<Body>,
+    on_request: &impl Fn(&mut Request<ReceivedBody>) -> Response<B>,
     timeout: Option<Duration>,
-    server: &Option<HeaderValue>,
+    server: Option<&HeaderValue>,
 ) -> Result<()> {
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    let mut connection_state = ConnectionState::KeepAlive;
-    while connection_state == ConnectionState::KeepAlive {
-        let mut reader = BufReader::with_capacity(BUFFER_CAPACITY, stream.try_clone()?);
-        let (mut response, new_connection_state) = match decode_request_headers(&mut reader, false)
-        {
-            Ok(request) => {
-                // Handles Expect header
-                if let Some(expect) = request.headers_ref().unwrap().get(EXPECT).cloned() {
-                    if request
-                        .version_ref()
-                        .map_or(true, |v| *v >= Version::HTTP_11)
-                        && expect.as_bytes().eq_ignore_ascii_case(b"100-continue")
-                    {
-                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-                        read_body_and_build_response(request, reader, on_request)
-                    } else {
-                        (
-                            build_text_response(
-                                StatusCode::EXPECTATION_FAILED,
-                                format!(
-                                    "Expect header value '{}' is not supported.",
-                                    String::from_utf8_lossy(expect.as_ref())
-                                ),
-                            ),
-                            ConnectionState::Close,
-                        )
-                    }
-                } else {
-                    read_body_and_build_response(request, reader, on_request)
-                }
-            }
-            Err(error) => {
-                if error.kind() == ErrorKind::ConnectionAborted {
-                    return Ok(()); // The client is disconnected. Let's ignore this error and do not try to write an answer that won't be received.
-                } else {
-                    (build_error(error), ConnectionState::Close)
-                }
-            }
+    loop {
+        let mut reader = ConnectionReader::from_tcp(stream.try_clone()?);
+        let request = match decode_request_headers(&mut reader, false) {
+            Ok(request) => request,
+            Err(error) if error.kind() == ErrorKind::ConnectionAborted => return Ok(()),
+            Err(error) => return write_response(&mut stream, build_error(error), server),
         };
-        connection_state = new_connection_state;
-
-        // Additional headers
-        if let Some(server) = server {
-            response
-                .headers_mut()
-                .entry(SERVER)
-                .or_insert_with(|| server.clone());
-        }
-
-        stream = encode_response(
-            &mut response,
-            BufWriter::with_capacity(BUFFER_CAPACITY, stream),
-        )?
-        .into_inner()
-        .map_err(|e| e.into_error())?;
-    }
-    Ok(())
-}
-
-#[derive(Eq, PartialEq, Debug, Copy, Clone)]
-enum ConnectionState {
-    Close,
-    KeepAlive,
-}
-
-fn read_body_and_build_response(
-    request: RequestBuilder,
-    reader: BufReader<TcpStream>,
-    on_request: &dyn Fn(&mut Request<Body>) -> Response<Body>,
-) -> (Response<Body>, ConnectionState) {
-    match decode_request_body(request, reader) {
-        Ok(mut request) => {
-            let response = on_request(&mut request);
-            // We make sure to finish reading the body
-            if let Err(error) = drain_body(request.body_mut()) {
-                (build_error(error), ConnectionState::Close) // TODO: ignore?
+        if let Some(expect) = request.headers_ref().unwrap().get(EXPECT) {
+            if request
+                .version_ref()
+                .map_or(true, |v| *v >= Version::HTTP_11)
+                && expect.as_bytes().eq_ignore_ascii_case(b"100-continue")
+            {
+                stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             } else {
-                let connection_state = request
-                    .headers()
-                    .get(CONNECTION)
-                    .and_then(|v| {
-                        v.as_bytes()
-                            .eq_ignore_ascii_case(b"close")
-                            .then_some(ConnectionState::Close)
-                    })
-                    .unwrap_or_else(|| {
-                        if request.version() <= Version::HTTP_10 {
-                            ConnectionState::Close
-                        } else {
-                            ConnectionState::KeepAlive
-                        }
-                    });
-                (response, connection_state)
+                return write_response(
+                    &mut stream,
+                    build_text_response(
+                        StatusCode::EXPECTATION_FAILED,
+                        format!(
+                            "Expect header value '{}' is not supported.",
+                            String::from_utf8_lossy(expect.as_ref())
+                        ),
+                    ),
+                    server,
+                );
             }
         }
-        Err(error) => (build_error(error), ConnectionState::Close),
+
+        let mut request = match decode_request_body(request, reader) {
+            Ok(request) => request,
+            Err(error) => return write_response(&mut stream, build_error(error), server),
+        };
+        let response = on_request(&mut request);
+        if let Err(error) = drain_body(request.body_mut()) {
+            return write_response(&mut stream, build_error(error), server);
+        }
+        let close = request.version() <= Version::HTTP_10
+            || request
+                .headers()
+                .get(CONNECTION)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"close"));
+        write_response(&mut stream, response, server)?;
+        if close {
+            return Ok(());
+        }
     }
 }
 
-fn build_error(error: Error) -> Response<Body> {
+fn write_response(
+    stream: &mut TcpStream,
+    mut response: Response<impl BodySource>,
+    server: Option<&HeaderValue>,
+) -> Result<()> {
+    if let Some(server) = server {
+        response
+            .headers_mut()
+            .entry(SERVER)
+            .or_insert_with(|| server.clone());
+    }
+    encode_response(
+        &mut response,
+        BufWriter::with_capacity(BUFFER_CAPACITY, stream),
+    )?
+    .flush()
+}
+
+fn build_error(error: Error) -> Response<Cursor<Vec<u8>>> {
     build_text_response(
         match error.kind() {
             ErrorKind::TimedOut => StatusCode::REQUEST_TIMEOUT,
@@ -297,15 +272,15 @@ fn build_error(error: Error) -> Response<Body> {
     )
 }
 
-fn build_text_response(status: StatusCode, text: String) -> Response<Body> {
+fn build_text_response(status: StatusCode, text: String) -> Response<Cursor<Vec<u8>>> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Body::from(text))
+        .body(Cursor::new(text.into_bytes()))
         .unwrap()
 }
 
-fn drain_body(body: &mut Body) -> Result<()> {
+fn drain_body(body: &mut ReceivedBody) -> Result<()> {
     if body.len() == Some(0) {
         return Ok(()); // Nothing to drain
     }
@@ -396,6 +371,40 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_borrowed_request_and_thread_local_response() -> Result<()> {
+        use crate::Client;
+        use std::rc::Rc;
+        use std::thread;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let uri = format!("http://{}/", listener.local_addr()?);
+        let timeout = Duration::from_secs(5);
+        let server = Server::new(|request| {
+            let mut data = Vec::new();
+            request.body_mut().read_to_end(&mut data).unwrap();
+            let reader: Box<dyn BodySource> = Box::new(Cursor::new(Rc::<[u8]>::from(data)));
+            Response::new(reader)
+        });
+        let server_thread = thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            (server.serve_connection)(stream, Some(timeout), None)
+        });
+
+        let data = Rc::<[u8]>::from(b"streamed in both directions".as_slice());
+        let request = Request::post(uri).body(Cursor::new(&data)).unwrap();
+        let response = Client::new()
+            .with_global_timeout(timeout)
+            .request(request)?;
+        let data_received = thread::spawn(move || response.into_body().to_string())
+            .join()
+            .unwrap()?;
+        server_thread.join().unwrap()?;
+        assert_eq!(data_received.as_bytes(), data.as_ref());
+        Ok(())
+    }
+
     fn test_server(
         request_host: &'static str,
         server_port: u16,
@@ -404,11 +413,11 @@ mod tests {
     ) -> Result<()> {
         Server::new(|request| {
             if request.uri().path() == "/" {
-                Response::builder().body(Body::from("home")).unwrap()
+                Response::builder().body(b"home".as_slice()).unwrap()
             } else {
                 Response::builder()
                     .status(StatusCode::NOT_FOUND)
-                    .body(Body::empty())
+                    .body(b"".as_slice())
                     .unwrap()
             }
         })
@@ -434,7 +443,7 @@ mod tests {
         let server_port = 9996;
         let request = b"GET / HTTP/1.1\nhost: localhost:9999\n\n";
         let response = b"HTTP/1.1 200 OK\r\nserver: OxHTTP/1.0\r\ncontent-length: 4\r\n\r\nhome";
-        Server::new(|_| Response::builder().body(Body::from("home")).unwrap())
+        Server::new(|_| Response::builder().body(b"home".as_slice()).unwrap())
             .bind((Ipv4Addr::LOCALHOST, server_port))
             .bind((Ipv6Addr::LOCALHOST, server_port))
             .with_server_name("OxHTTP/1.0")
