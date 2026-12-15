@@ -289,6 +289,7 @@ impl Client {
                 not(feature = "rustls-ring-native")
             ))]
             let rustls_config = RUSTLS_CONFIG.get_or_init(|| {
+                #[expect(deprecated)] // TODO: use better ClientConfig API
                 Arc::new(
                     ClientConfig::builder()
                         .with_root_certificates(RootCertStore {

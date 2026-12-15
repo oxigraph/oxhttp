@@ -64,6 +64,7 @@ flate2 = ["dep:flate2"]
 [[bench]]
 name = "lib"
 harness = false
+required-features = ["client", "server"]
 
 [package.metadata.docs.rs]
 all-features = true
