@@ -37,14 +37,14 @@ Example:
 ```rust no_run
 use oxhttp::Client;
 use oxhttp::model::header::CONTENT_TYPE;
-use oxhttp::model::{Body, Request, StatusCode};
+use oxhttp::model::{Request, StatusCode};
 
 let client = Client::new();
 let response = client
     .request(
         Request::builder()
             .uri("http://example.com")
-            .body(Body::empty())
+            .body(b"".as_slice())
             .unwrap(),
     )
     .unwrap();
@@ -64,18 +64,18 @@ Example:
 
 ```rust no_run
 use oxhttp::Server;
-use oxhttp::model::{Body, Response, StatusCode};
+use oxhttp::model::{Response, StatusCode};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 // Return "home" for "/" and 404 for every other path.
 let mut server = Server::new(|request| {
     if request.uri().path() == "/" {
-        Response::builder().body(Body::from("home")).unwrap()
+        Response::builder().body(b"home".as_slice()).unwrap()
     } else {
         Response::builder()
             .status(StatusCode::NOT_FOUND)
-            .body(Body::empty())
+            .body(b"".as_slice())
             .unwrap()
     }
 });

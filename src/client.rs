@@ -1,11 +1,13 @@
 #![allow(unreachable_code, clippy::needless_return)]
 
-use crate::io::{decode_response, encode_request, BUFFER_CAPACITY};
+use crate::io::{decode_response, encode_request, ConnectionReader, BUFFER_CAPACITY};
 use crate::model::header::{
     InvalidHeaderValue, ACCEPT_ENCODING, CONNECTION, LOCATION, RANGE, USER_AGENT,
 };
 use crate::model::uri::Scheme;
-use crate::model::{Body, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use crate::model::{
+    BodySource, HeaderValue, Method, ReceivedBody, Request, Response, StatusCode, Uri,
+};
 use crate::utils::{invalid_data_error, invalid_input_error};
 use http::Version;
 #[cfg(feature = "native-tls")]
@@ -42,7 +44,7 @@ use rustls_pki_types::ServerName;
     not(feature = "native-tls")
 ))]
 use rustls_platform_verifier::ConfigVerifierExt;
-use std::io::{BufReader, BufWriter, Error, ErrorKind, Result};
+use std::io::{BufWriter, Error, ErrorKind, Result};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(all(
     any(
@@ -99,7 +101,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 ///
 /// ```
 /// use http::header::CONTENT_TYPE;
-/// use oxhttp::model::{Body, HeaderName, Method, Request, StatusCode};
+/// use oxhttp::model::{HeaderName, Method, Request, StatusCode};
 /// use oxhttp::Client;
 /// use std::io::Read;
 ///
@@ -107,7 +109,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 /// let response = client.request(
 ///     Request::builder()
 ///         .uri("http://example.com")
-///         .body(Body::empty())?,
+///         .body(std::io::empty())?,
 /// )?;
 /// assert_eq!(response.status(), StatusCode::OK);
 /// assert_eq!(
@@ -155,17 +157,24 @@ impl Client {
         self
     }
 
-    pub fn request(&self, request: Request<impl Into<Body>>) -> Result<Response<Body>> {
-        let mut request = request.map(Into::into);
+    /// Sends a request and returns its response with a streaming body.
+    pub fn request(&self, request: Request<impl BodySource>) -> Result<Response<ReceivedBody>> {
+        let (mut parts, body) = request.into_parts();
+        let mut body = Some(body);
         // Loops the number of allowed redirections + 1
         for _ in 0..(self.redirection_limit + 1) {
+            let mut empty = std::io::empty();
+            let request_body: &mut dyn BodySource = match &mut body {
+                Some(body) => body,
+                None => &mut empty,
+            };
+            let mut request = Request::from_parts(parts, request_body);
             let previous_method = request.method().clone();
             let response = self.single_request(&mut request)?;
             let Some(location) = response.headers().get(LOCATION) else {
                 return Ok(response);
             };
-            let mut request_builder = Request::builder();
-            request_builder = request_builder.method(match response.status() {
+            let method = match response.status() {
                 StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
                     if previous_method == Method::HEAD {
                         Method::HEAD
@@ -179,26 +188,27 @@ impl Client {
                     previous_method
                 }
                 _ => return Ok(response),
-            });
+            };
             let location = location.to_str().map_err(invalid_data_error)?;
-            request_builder = request_builder.uri(join_urls(request.uri(), location)?);
-            for (header_name, header_value) in request.headers() {
-                request_builder = request_builder.header(header_name, header_value);
-            }
-            request = request_builder.body(Body::empty()).map_err(|e| {
-                invalid_input_error(format!(
-                    "Failure when trying to build the redirected request: {e}"
-                ))
-            })?;
+            let uri = join_urls(request.uri(), location)?;
+            (parts, _) = request.into_parts();
+            parts.method = method;
+            parts.uri = uri;
+            parts.version = Version::default();
+            parts.extensions.clear();
+            body = None;
         }
         Err(Error::other(format!(
             "The server requested too many redirects ({}). The latest redirection target is {}",
             self.redirection_limit + 1,
-            request.uri()
+            parts.uri
         )))
     }
 
-    fn single_request(&self, request: &mut Request<Body>) -> Result<Response<Body>> {
+    fn single_request(
+        &self,
+        request: &mut Request<impl BodySource>,
+    ) -> Result<Response<ReceivedBody>> {
         // Additional headers
         {
             let request_version = request.version();
@@ -241,7 +251,7 @@ impl Client {
                 encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
                     .into_inner()
                     .map_err(|e| e.into_error())?;
-            return decode_response(BufReader::with_capacity(BUFFER_CAPACITY, stream));
+            return decode_response(ConnectionReader::from_tcp(stream));
         }
 
         #[cfg(feature = "native-tls")]
@@ -261,7 +271,7 @@ impl Client {
                 encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
                     .into_inner()
                     .map_err(|e| e.into_error())?;
-            return decode_response(BufReader::with_capacity(BUFFER_CAPACITY, stream));
+            return decode_response(ConnectionReader::from_tls(stream));
         }
         #[cfg(all(
             any(
@@ -289,7 +299,7 @@ impl Client {
                 not(feature = "rustls-ring-native")
             ))]
             let rustls_config = RUSTLS_CONFIG.get_or_init(|| {
-                #[expect(deprecated)] // TODO: use better ClientConfig API
+                #[allow(deprecated)] // TODO: use better ClientConfig API
                 Arc::new(
                     ClientConfig::builder()
                         .with_root_certificates(RootCertStore {
@@ -309,7 +319,7 @@ impl Client {
                 encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
                     .into_inner()
                     .map_err(|e| e.into_error())?;
-            return decode_response(BufReader::with_capacity(BUFFER_CAPACITY, stream));
+            return decode_response(ConnectionReader::from_tls(stream));
         }
 
         #[cfg(not(any(
@@ -419,7 +429,7 @@ mod tests {
         let response = client.request(
             Request::builder()
                 .uri("http://example.com")
-                .body(())
+                .body(std::io::empty())
                 .unwrap(),
         )?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -441,7 +451,7 @@ mod tests {
         let response = client.request(
             Request::builder()
                 .uri("http://example.com")
-                .body(())
+                .body(std::io::empty())
                 .unwrap(),
         )?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -458,7 +468,7 @@ mod tests {
         let response = client.request(
             Request::builder()
                 .uri("http://example.com:80")
-                .body(())
+                .body(std::io::empty())
                 .unwrap(),
         )?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -476,7 +486,7 @@ mod tests {
             .request(
                 Request::builder()
                     .uri("http://example.com:22")
-                    .body(())
+                    .body(std::io::empty())
                     .unwrap(),
             )
             .is_err());
@@ -495,7 +505,7 @@ mod tests {
         let response = client.request(
             Request::builder()
                 .uri("https://example.com")
-                .body(())
+                .body(std::io::empty())
                 .unwrap(),
         )?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -520,7 +530,7 @@ mod tests {
             .request(
                 Request::builder()
                     .uri("https://example.com")
-                    .body(())
+                    .body(std::io::empty())
                     .unwrap()
             )
             .is_err());
@@ -532,7 +542,7 @@ mod tests {
         let response = client.request(
             Request::builder()
                 .uri("http://example.com/not_existing")
-                .body(())
+                .body(std::io::empty())
                 .unwrap(),
         )?;
         assert!(matches!(
@@ -549,7 +559,7 @@ mod tests {
             .request(
                 Request::builder()
                     .uri("file://example.com/not_existing")
-                    .body(())
+                    .body(std::io::empty())
                     .unwrap(),
             )
             .is_err());
@@ -571,7 +581,7 @@ mod tests {
         let response = client.request(
             Request::builder()
                 .uri("http://wikipedia.org")
-                .body(())
+                .body(std::io::empty())
                 .unwrap(),
         )?;
         assert_eq!(response.status(), StatusCode::OK);

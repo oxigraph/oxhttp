@@ -1,14 +1,13 @@
 use codspeed_criterion_compat::{criterion_group, criterion_main, Criterion};
-use oxhttp::model::{Body, Request, Response, Uri};
+use oxhttp::model::{BodyFraming, BodySource, ReceivedBody, Request, Response, Uri};
 use oxhttp::{Client, Server};
 use std::collections::HashSet;
-use std::io;
-use std::io::Read;
+use std::io::{self, Cursor, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Mutex, OnceLock};
 
-fn spawn_server_once(
-    on_request: impl Fn(&mut Request<Body>) -> Response<Body> + Send + Sync + 'static,
+fn spawn_server_once<B: BodySource>(
+    on_request: impl Fn(&mut Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
     port: u16,
 ) -> Uri {
     static SERVERS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
@@ -27,10 +26,15 @@ fn client_server_no_body(c: &mut Criterion) {
     let client = Client::new();
 
     c.bench_function("client_server_no_body", |b| {
-        let uri = spawn_server_once(|_| Response::builder().body(Body::empty()).unwrap(), 3456);
+        let uri = spawn_server_once(|_| Response::builder().body(io::empty()).unwrap(), 3456);
         b.iter(|| {
             client
-                .request(Request::builder().uri(uri.clone()).body(()).unwrap())
+                .request(
+                    Request::builder()
+                        .uri(uri.clone())
+                        .body(io::empty())
+                        .unwrap(),
+                )
                 .unwrap();
         })
     });
@@ -45,7 +49,7 @@ fn client_server_fixed_body(c: &mut Criterion) {
             |request| {
                 let mut body = Vec::new();
                 request.body_mut().read_to_end(&mut body).unwrap();
-                Response::builder().body(Body::from(body)).unwrap()
+                Response::builder().body(Cursor::new(body)).unwrap()
             },
             3457,
         );
@@ -54,7 +58,7 @@ fn client_server_fixed_body(c: &mut Criterion) {
                 .request(
                     Request::builder()
                         .uri(uri.clone())
-                        .body(body.clone())
+                        .body(body.as_slice())
                         .unwrap(),
                 )
                 .unwrap();
@@ -68,7 +72,7 @@ fn client_server_chunked_body(c: &mut Criterion) {
             |request| {
                 let mut body = Vec::new();
                 request.body_mut().read_to_end(&mut body).unwrap();
-                Response::builder().body(Body::empty()).unwrap()
+                Response::builder().body(io::empty()).unwrap()
             },
             3458,
         );
@@ -78,7 +82,7 @@ fn client_server_chunked_body(c: &mut Criterion) {
                 .request(
                     Request::builder()
                         .uri(uri.clone())
-                        .body(Body::from_read(ChunkedReader::default()))
+                        .body(ChunkedReader::default())
                         .unwrap(),
                 )
                 .unwrap();
@@ -108,5 +112,11 @@ impl Read for ChunkedReader {
         self.counter += 1;
         buf.fill(12);
         Ok(buf.len())
+    }
+}
+
+impl BodySource for ChunkedReader {
+    fn framing(&self) -> BodyFraming<'_> {
+        BodyFraming::Chunked { trailers: None }
     }
 }
