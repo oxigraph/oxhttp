@@ -4,12 +4,14 @@ use crate::model::{BodyFraming, BodySource, HeaderMap};
 use flate2::read::{DeflateDecoder, GzDecoder};
 use std::fmt;
 #[cfg(feature = "server")]
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::io::{Error, ErrorKind, Read, Result, Take};
 #[cfg(any(feature = "server", feature = "flate2"))]
 use std::mem::replace;
 #[cfg(feature = "server")]
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+#[cfg(feature = "server")]
+use std::sync::{Arc, OnceLock};
 
 /// A body returned by the library in a client response or a server request.
 ///
@@ -18,6 +20,8 @@ pub struct ReceivedBody {
     kind: ReceivedBodyKind,
     #[cfg(feature = "server")]
     return_reader: Option<SyncSender<ReceivedBodyReader>>,
+    #[cfg(feature = "server")]
+    pending_continue: Option<PendingContinue>,
 }
 
 enum ReceivedBodyKind {
@@ -52,6 +56,8 @@ impl ReceivedBody {
             kind,
             #[cfg(feature = "server")]
             return_reader: None,
+            #[cfg(feature = "server")]
+            pending_continue: None,
         }
     }
 
@@ -76,6 +82,16 @@ impl ReceivedBody {
         Self::new(ReceivedBodyKind::Deflate(DeflateDecoder::new(Box::new(
             reader,
         ))))
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn expect_continue(&mut self) -> Option<PendingContinue> {
+        if self.reader().len() == Some(0) {
+            return None;
+        }
+        let pending = PendingContinue::default();
+        self.pending_continue = Some(pending.clone());
+        Some(pending)
     }
 
     #[cfg(feature = "server")]
@@ -152,12 +168,30 @@ impl Drop for ReceivedBody {
 impl Read for ReceivedBody {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(feature = "server")]
+        if let Some(pending) = &self.pending_continue {
+            // The final response waits for this initialization to finish or claims it first.
+            pending.finish(|| {
+                let reader = match self.reader() {
+                    ReceivedBodyReader::Fixed { content, .. } => content.get_ref(),
+                    ReceivedBodyReader::Chunked { reader, .. } => reader,
+                    ReceivedBodyReader::Empty => {
+                        unreachable!("an empty body has no pending continue")
+                    }
+                };
+                reader
+                    .tcp_stream()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            })?;
+            self.pending_continue = None;
+        }
         match &mut self.kind {
             ReceivedBodyKind::Plain(reader) => reader.read(buf),
             #[cfg(feature = "flate2")]
             ReceivedBodyKind::Deflate(decoder) => decoder.read(buf),
-            #[cfg(feature = "flate2")]
-            ReceivedBodyKind::PendingGzip(_) if buf.is_empty() => Ok(0),
             #[cfg(feature = "flate2")]
             ReceivedBodyKind::PendingGzip(_) => {
                 let ReceivedBodyKind::PendingGzip(reader) = replace(
@@ -318,6 +352,28 @@ impl Read for ReceivedBodyReader {
                 Ok(read)
             }
             Self::Chunked { reader, decoder } => decoder.read(reader, buf),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingContinue(Arc<OnceLock<Result<()>>>);
+
+#[cfg(feature = "server")]
+impl PendingContinue {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.get().is_none()
+    }
+
+    pub(crate) fn finish(&self, action: impl FnOnce() -> Result<()>) -> Result<()> {
+        match self.0.get_or_init(action) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(if let Some(code) = error.raw_os_error() {
+                Error::from_raw_os_error(code)
+            } else {
+                Error::new(error.kind(), error.to_string())
+            }),
         }
     }
 }

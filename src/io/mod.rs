@@ -2,6 +2,8 @@ mod decoder;
 mod encoder;
 mod stream;
 
+#[cfg(feature = "server")]
+pub(crate) use decoder::PendingContinue;
 pub use decoder::{decode_request_body, decode_request_headers, decode_response, ReceivedBody};
 pub use encoder::{encode_request, encode_response};
 pub(super) use stream::ConnectionReader;
