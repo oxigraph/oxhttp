@@ -71,6 +71,13 @@ macro_rules! delegate_reader {
     };
 }
 
+#[cfg(feature = "server")]
+impl ConnectionReader {
+    pub(crate) fn buffer(&self) -> &[u8] {
+        delegate_reader!(self, buffer)
+    }
+}
+
 impl Read for ConnectionReader {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {

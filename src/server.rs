@@ -4,8 +4,8 @@ use crate::io::{
 use crate::model::header::{InvalidHeaderValue, CONNECTION, CONTENT_TYPE, EXPECT, SERVER};
 use crate::model::{BodySource, HeaderValue, ReceivedBody, Request, Response, StatusCode, Version};
 use std::fmt;
-use std::io::{copy, sink, BufWriter, Cursor, Error, ErrorKind, Result, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{BufWriter, Cursor, Error, ErrorKind, Result, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
 use std::time::Duration;
@@ -57,7 +57,7 @@ impl Server {
     /// The server reads each response body on the same thread that calls the handler.
     #[inline]
     pub fn new<B: BodySource>(
-        on_request: impl Fn(&mut Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
+        on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
     ) -> Self {
         Self {
             serve_connection: Arc::new(move |stream, timeout, server| {
@@ -187,19 +187,20 @@ impl ListeningServer {
 }
 
 fn accept_request<B: BodySource>(
-    mut stream: TcpStream,
-    on_request: &impl Fn(&mut Request<ReceivedBody>) -> Response<B>,
+    stream: TcpStream,
+    on_request: &impl Fn(Request<ReceivedBody>) -> Response<B>,
     timeout: Option<Duration>,
     server: Option<&HeaderValue>,
 ) -> Result<()> {
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = ConnectionReader::from_tcp(stream);
     loop {
-        let mut reader = ConnectionReader::from_tcp(stream.try_clone()?);
         let request = match decode_request_headers(&mut reader, false) {
             Ok(request) => request,
             Err(error) if error.kind() == ErrorKind::ConnectionAborted => return Ok(()),
-            Err(error) => return write_response(&mut stream, build_error(error), server),
+            Err(error) => return write_response(&writer, build_error(error), server, true),
         };
         if let Some(expect) = request.headers_ref().unwrap().get(EXPECT) {
             if request
@@ -207,10 +208,10 @@ fn accept_request<B: BodySource>(
                 .map_or(true, |v| *v >= Version::HTTP_11)
                 && expect.as_bytes().eq_ignore_ascii_case(b"100-continue")
             {
-                stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             } else {
                 return write_response(
-                    &mut stream,
+                    &writer,
                     build_text_response(
                         StatusCode::EXPECTATION_FAILED,
                         format!(
@@ -219,34 +220,38 @@ fn accept_request<B: BodySource>(
                         ),
                     ),
                     server,
+                    true,
                 );
             }
         }
 
         let mut request = match decode_request_body(request, reader) {
             Ok(request) => request,
-            Err(error) => return write_response(&mut stream, build_error(error), server),
+            Err(error) => return write_response(&writer, build_error(error), server, true),
         };
-        let response = on_request(&mut request);
-        if let Err(error) = drain_body(request.body_mut()) {
-            return write_response(&mut stream, build_error(error), server);
-        }
         let close = request.version() <= Version::HTTP_10
             || request
                 .headers()
                 .get(CONNECTION)
                 .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"close"));
-        write_response(&mut stream, response, server)?;
-        if close {
-            return Ok(());
-        }
+        let returned_reader = (!close).then(|| request.body_mut().return_reader_on_drop());
+        let response = on_request(request);
+        let next_reader =
+            returned_reader.and_then(|reader| reader.try_recv().ok()?.into_drained_reader());
+        write_response(&writer, response, server, next_reader.is_none())?;
+        let Some(next_reader) = next_reader else {
+            // A retained request body may still hold the reading socket handle.
+            return writer.shutdown(Shutdown::Write);
+        };
+        reader = next_reader;
     }
 }
 
 fn write_response(
-    stream: &mut TcpStream,
+    stream: &TcpStream,
     mut response: Response<impl BodySource>,
     server: Option<&HeaderValue>,
+    close: bool,
 ) -> Result<()> {
     if let Some(server) = server {
         response
@@ -257,6 +262,7 @@ fn write_response(
     encode_response(
         &mut response,
         BufWriter::with_capacity(BUFFER_CAPACITY, stream),
+        close,
     )?
     .flush()
 }
@@ -278,14 +284,6 @@ fn build_text_response(status: StatusCode, text: String) -> Response<Cursor<Vec<
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Cursor::new(text.into_bytes()))
         .unwrap()
-}
-
-fn drain_body(body: &mut ReceivedBody) -> Result<()> {
-    if body.len() == Some(0) {
-        return Ok(()); // Nothing to drain
-    }
-    copy(body, &mut sink())?;
-    Ok(())
 }
 
 /// Dumb semaphore allowing to overflow capacity
@@ -349,8 +347,149 @@ mod tests {
             "POST /foo HTTP/1.1\nhost: localhost:9999\nexpect: 100-continue\nconnection:close\ncontent-length:4\n\nabcd",
         ], [
             "HTTP/1.1 200 OK\r\nserver: OxHTTP/1.0\r\ncontent-length: 4\r\n\r\nhome",
-            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nserver: OxHTTP/1.0\r\ncontent-length: 0\r\n\r\n"
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nconnection: close\r\nserver: OxHTTP/1.0\r\ncontent-length: 0\r\n\r\n"
         ])
+    }
+
+    #[test]
+    fn test_reuse_after_draining_buffered_request_bodies() -> Result<()> {
+        let requests = b"\
+GET / HTTP/1.1\r\nHost: localhost\r\n\r\n\
+POST /fixed HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd\
+POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
+2\r\nab\r\n2\r\ncd\r\n0\r\nX-Trailer: yes\r\n\r\n\
+GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let responses = serve_test_requests(requests, |request| {
+            let (parts, mut body) = request.into_parts();
+            if parts.uri.path() == "/fixed" {
+                let mut byte = [0];
+                body.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, *b"a");
+            }
+            drop(body);
+            Response::new(Cursor::new(parts.uri.path().as_bytes().to_vec()))
+        })?;
+        assert_eq!(
+            responses,
+            concat!(
+                "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n/",
+                "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\n/fixed",
+                "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n/chunked",
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\n/last",
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_incomplete_upload_gets_handler_response() -> Result<()> {
+        for body in [
+            "Content-Length: 4\r\n\r\nab",
+            "Transfer-Encoding: chunked\r\n\r\n4\r\nab",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX-Trailer: yes\r\n",
+            "Content-Encoding: gzip\r\nContent-Length: 100\r\n\r\n",
+            "Connection: close\r\nContent-Length: 4\r\n\r\nab",
+        ] {
+            let request = format!("POST / HTTP/1.1\r\nHost: localhost\r\n{body}");
+            let responses = serve_test_requests(request.as_bytes(), |_| {
+                Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .body(b"stop".as_slice())
+                    .unwrap()
+            })?;
+            assert_eq!(
+                responses,
+                "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-length: 4\r\n\r\nstop"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_request_body_streamed_in_response() -> Result<()> {
+        let responses = serve_test_requests(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd",
+            |request| Response::new(request.into_body()),
+        )?;
+        assert_eq!(
+            responses,
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 4\r\n\r\nabcd"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_retained_request_body_closes_connection() -> Result<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let responses = serve_test_requests(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd",
+            move |request| {
+                sender.try_send(request.into_body()).unwrap();
+                Response::new(b"ok".as_slice())
+            },
+        )?;
+        assert_eq!(
+            responses,
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok"
+        );
+        assert_eq!(receiver.try_recv().unwrap().to_string()?, "abcd");
+        Ok(())
+    }
+
+    #[cfg(feature = "flate2")]
+    #[test]
+    fn test_reuse_after_draining_buffered_compressed_request_body() -> Result<()> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"hello")?;
+        let compressed = encoder.finish()?;
+
+        let mut requests = Vec::new();
+        write!(
+            requests,
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n",
+            compressed.len()
+        )?;
+        requests.extend_from_slice(&compressed);
+        requests.extend_from_slice(
+            b"\r\n0\r\nX-Trailer: yes\r\n\r\nGET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let responses = serve_test_requests(&requests, |mut request| {
+            if request.uri().path() == "/" {
+                let mut byte = [0];
+                request.body_mut().read_exact(&mut byte).unwrap();
+                assert_eq!(byte, *b"h");
+            }
+            Response::new(b"ok".as_slice())
+        })?;
+        assert_eq!(
+            responses,
+            concat!(
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok",
+            )
+        );
+        Ok(())
+    }
+
+    fn serve_test_requests<B: BodySource>(
+        requests: &[u8],
+        on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
+    ) -> Result<String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        client.write_all(requests)?;
+        let (stream, _) = listener.accept()?;
+        let server = ThreadBuilder::new().spawn(move || {
+            accept_request(stream, &on_request, Some(Duration::from_secs(5)), None)
+        })?;
+        let mut responses = String::new();
+        client.read_to_string(&mut responses)?;
+        server.join().unwrap()?;
+        Ok(responses)
     }
 
     #[test]
@@ -358,7 +497,7 @@ mod tests {
         test_server(
             "::1", 9998,
             ["GET / HTTP/1.1\nhost: localhost:9999\nfoo\n\n"],
-            ["HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\nserver: OxHTTP/1.0\r\ncontent-length: 19\r\n\r\ninvalid header name"],
+            ["HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-type: text/plain; charset=utf-8\r\nserver: OxHTTP/1.0\r\ncontent-length: 19\r\n\r\ninvalid header name"],
         )
     }
 
@@ -367,13 +506,13 @@ mod tests {
         test_server(
             "127.0.0.1", 9997,
             ["GET / HTTP/1.1\nhost: localhost:9999\nexpect: bad\n\n"],
-            ["HTTP/1.1 417 Expectation Failed\r\ncontent-type: text/plain; charset=utf-8\r\nserver: OxHTTP/1.0\r\ncontent-length: 43\r\n\r\nExpect header value 'bad' is not supported."],
+            ["HTTP/1.1 417 Expectation Failed\r\nconnection: close\r\ncontent-type: text/plain; charset=utf-8\r\nserver: OxHTTP/1.0\r\ncontent-length: 43\r\n\r\nExpect header value 'bad' is not supported."],
         )
     }
 
     #[cfg(feature = "client")]
     #[test]
-    fn test_borrowed_request_and_thread_local_response() -> Result<()> {
+    fn test_owned_request_and_thread_local_response() -> Result<()> {
         use crate::Client;
         use std::rc::Rc;
         use std::thread;
@@ -382,8 +521,7 @@ mod tests {
         let uri = format!("http://{}/", listener.local_addr()?);
         let timeout = Duration::from_secs(5);
         let server = Server::new(|request| {
-            let mut data = Vec::new();
-            request.body_mut().read_to_end(&mut data).unwrap();
+            let data = request.into_body().to_vec().unwrap();
             let reader: Box<dyn BodySource> = Box::new(Cursor::new(Rc::<[u8]>::from(data)));
             Response::new(reader)
         });
