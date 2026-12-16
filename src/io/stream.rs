@@ -73,6 +73,14 @@ macro_rules! delegate_reader {
 
 #[cfg(feature = "server")]
 impl ConnectionReader {
+    pub(crate) fn tcp_stream(&self) -> &TcpStream {
+        #[allow(unreachable_patterns)] // TLS is only available in some client builds.
+        match self {
+            Self::Tcp(reader) => reader.get_ref(),
+            _ => unreachable!("server connections use plain TCP"),
+        }
+    }
+
     pub(crate) fn buffer(&self) -> &[u8] {
         delegate_reader!(self, buffer)
     }

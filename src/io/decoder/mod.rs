@@ -14,6 +14,8 @@ use std::str::FromStr;
 
 mod body;
 
+#[cfg(feature = "server")]
+pub(crate) use body::PendingContinue;
 pub use body::ReceivedBody;
 use body::ReceivedBodyReader;
 
