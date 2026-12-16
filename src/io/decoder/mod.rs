@@ -15,6 +15,7 @@ use std::str::FromStr;
 mod body;
 
 pub use body::ReceivedBody;
+use body::ReceivedBodyReader;
 
 const DEFAULT_SIZE: usize = 1024;
 const MAX_HEADER_SIZE: u64 = 8 * 1024;
@@ -96,9 +97,9 @@ pub fn decode_request_body(
     reader: ConnectionReader,
 ) -> Result<Request<ReceivedBody>> {
     let body = if let Some(headers) = request.headers_ref() {
-        decode_body(headers, reader)?
+        decode_body(headers, reader, true)?
     } else {
-        ReceivedBody::empty()
+        ReceivedBody::plain(ReceivedBodyReader::fixed(reader, 0))
     };
     request
         .body(body)
@@ -132,9 +133,9 @@ pub fn decode_response(mut reader: ConnectionReader) -> Result<Response<Received
     decode_headers(parsed_response.headers, response.headers_mut().unwrap())?;
 
     let body = if let Some(headers) = response.headers_ref() {
-        decode_body(headers, reader)?
+        decode_body(headers, reader, false)?
     } else {
-        ReceivedBody::empty()
+        ReceivedBody::plain(ReceivedBodyReader::Empty)
     };
     Ok(response.body(body).unwrap())
 }
@@ -169,7 +170,11 @@ fn read_header_bytes(reader: impl BufRead) -> Result<Vec<u8>> {
     Ok(buffer)
 }
 
-fn decode_body(headers: &HeaderMap, reader: ConnectionReader) -> Result<ReceivedBody> {
+fn decode_body(
+    headers: &HeaderMap,
+    reader: ConnectionReader,
+    is_request: bool,
+) -> Result<ReceivedBody> {
     let content_length = unique_header(headers, &CONTENT_LENGTH)?;
     let transfer_encoding = unique_header(headers, &TRANSFER_ENCODING)?;
     let body = match (content_length, transfer_encoding) {
@@ -184,11 +189,11 @@ fn decode_body(headers: &HeaderMap, reader: ConnectionReader) -> Result<Received
                 .map_err(invalid_data_error)?
                 .parse::<u64>()
                 .map_err(invalid_data_error)?;
-            ReceivedBody::from_read_and_len(reader, len)
+            ReceivedBodyReader::fixed(reader, len)
         }
         (None, Some(transfer_encoding)) => {
             if transfer_encoding.as_ref().eq_ignore_ascii_case(b"chunked") {
-                ReceivedBody::from_chunked(reader)
+                ReceivedBodyReader::chunked(reader)
             } else {
                 return Err(invalid_data_error(format!(
                     "Transfer-Encoding: {} is not supported",
@@ -196,10 +201,12 @@ fn decode_body(headers: &HeaderMap, reader: ConnectionReader) -> Result<Received
                 )));
             }
         }
-        (None, None) => ReceivedBody::empty(),
+        // Even a bodyless request owns the buffer, which may contain the next request.
+        (None, None) if is_request => ReceivedBodyReader::fixed(reader, 0),
+        (None, None) => ReceivedBodyReader::Empty,
     };
 
-    decode_content_encoding(body, headers)
+    decode_content_encoding(body, headers, is_request)
 }
 
 fn decode_headers(from: &[Header<'_>], to: &mut HeaderMap) -> Result<()> {
@@ -215,18 +222,19 @@ fn decode_headers(from: &[Header<'_>], to: &mut HeaderMap) -> Result<()> {
     Ok(())
 }
 
-fn decode_content_encoding(body: ReceivedBody, headers: &HeaderMap) -> Result<ReceivedBody> {
-    let Some(content_encoding) = unique_header(headers, &CONTENT_ENCODING)? else {
-        return Ok(body);
-    };
-    match content_encoding.as_ref() {
-        b"identity" => Ok(body),
+fn decode_content_encoding(
+    reader: ReceivedBodyReader,
+    headers: &HeaderMap,
+    #[cfg_attr(not(feature = "flate2"), allow(unused_variables))] is_request: bool,
+) -> Result<ReceivedBody> {
+    let content_encoding = unique_header(headers, &CONTENT_ENCODING)?;
+    Ok(match content_encoding.map(HeaderValue::as_bytes) {
         #[cfg(feature = "flate2")]
-        b"gzip" => Ok(body.decode_gzip()),
+        Some(b"gzip") => ReceivedBody::gzip(reader, is_request),
         #[cfg(feature = "flate2")]
-        b"deflate" => Ok(body.decode_deflate()),
-        _ => Ok(body),
-    }
+        Some(b"deflate") => ReceivedBody::deflate(reader),
+        _ => ReceivedBody::plain(reader),
+    })
 }
 
 fn unique_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a HeaderValue>> {
@@ -238,38 +246,48 @@ fn unique_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option
     Ok(value)
 }
 
-struct ChunkedDecoder {
-    reader: ConnectionReader,
+pub(crate) struct ChunkedDecoder {
     buffer: Vec<u8>,
     is_start: bool,
     chunk_position: usize,
     chunk_size: usize,
     trailers: Option<HeaderMap>,
+    #[cfg(feature = "server")]
+    read_failed: bool,
 }
 
 impl ChunkedDecoder {
-    fn new(reader: ConnectionReader) -> Self {
+    fn new() -> Self {
         Self {
-            reader,
             buffer: Vec::with_capacity(DEFAULT_SIZE),
             is_start: true,
             chunk_position: 0,
             chunk_size: 0,
             trailers: None,
+            #[cfg(feature = "server")]
+            read_failed: false,
         }
     }
 
     fn trailers(&self) -> Option<&HeaderMap> {
         self.trailers.as_ref()
     }
-}
 
-impl Read for ChunkedDecoder {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+    fn read(&mut self, reader: &mut impl BufRead, buf: &mut [u8]) -> Result<usize> {
+        let result = self.read_chunk(reader, buf);
+        #[cfg(feature = "server")]
+        {
+            // A failed read may have consumed part of the framing.
+            self.read_failed |= result.is_err();
+        }
+        result
+    }
+
+    fn read_chunk(&mut self, reader: &mut impl BufRead, buf: &mut [u8]) -> Result<usize> {
         loop {
             // In case we still have data
             if self.chunk_position < self.chunk_size {
-                let inner_buf = self.reader.fill_buf()?;
+                let inner_buf = reader.fill_buf()?;
                 if inner_buf.is_empty() {
                     return Err(invalid_data_error(
                         "Unexpected stream end in the middle of a chunked content",
@@ -280,7 +298,7 @@ impl Read for ChunkedDecoder {
                     self.chunk_size - self.chunk_position,
                 );
                 buf[..size].copy_from_slice(&inner_buf[..size]);
-                self.reader.consume(size);
+                reader.consume(size);
                 self.chunk_position += size;
                 return Ok(size);
             }
@@ -292,9 +310,7 @@ impl Read for ChunkedDecoder {
             } else {
                 // chunk end
                 self.buffer.clear();
-                (&mut self.reader)
-                    .take(2)
-                    .read_until(b'\n', &mut self.buffer)?;
+                reader.take(2).read_until(b'\n', &mut self.buffer)?;
                 if self.buffer != b"\r\n" && self.buffer != b"\n" {
                     return Err(invalid_data_error("Invalid chunked element end"));
                 }
@@ -302,7 +318,7 @@ impl Read for ChunkedDecoder {
 
             // We load a new chunk
             self.buffer.clear();
-            (&mut self.reader)
+            (&mut *reader)
                 .take(2 * MAX_HEADER_SIZE)
                 .read_until(b'\n', &mut self.buffer)?;
             if self.buffer.len() > (MAX_HEADER_SIZE as usize) {
@@ -321,7 +337,7 @@ impl Read for ChunkedDecoder {
 
             if self.chunk_size == 0 {
                 // we read the trailers
-                let mut reader = (&mut self.reader).take(2 * MAX_HEADER_SIZE); // Makes sure we do not buffer too much
+                let mut reader = reader.take(2 * MAX_HEADER_SIZE); // Makes sure we do not buffer too much
                 self.buffer.clear();
                 self.buffer.push(b'\n');
                 loop {
@@ -642,7 +658,7 @@ mod tests {
         let mut response = decode_response(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello")?;
         response.body_mut().read_exact(&mut [0; 2])?;
 
-        let encoded = encode_response(&mut response, Vec::new())?;
+        let encoded = encode_response(&mut response, Vec::new(), false)?;
         assert_eq!(encoded, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nllo");
         Ok(())
     }
@@ -652,7 +668,7 @@ mod tests {
         let encoded = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\ntest: foo\r\n\r\n";
         let mut response = decode_response(encoded)?;
 
-        assert_eq!(encode_response(&mut response, Vec::new())?, encoded);
+        assert_eq!(encode_response(&mut response, Vec::new(), false)?, encoded);
         Ok(())
     }
 

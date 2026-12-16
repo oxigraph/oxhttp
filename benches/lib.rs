@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Mutex, OnceLock};
 
 fn spawn_server_once<B: BodySource>(
-    on_request: impl Fn(&mut Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
+    on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
     port: u16,
 ) -> Uri {
     static SERVERS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
@@ -47,8 +47,7 @@ fn client_server_fixed_body(c: &mut Criterion) {
     c.bench_function("client_server_fixed_body", |b| {
         let uri = spawn_server_once(
             |request| {
-                let mut body = Vec::new();
-                request.body_mut().read_to_end(&mut body).unwrap();
+                let body = request.into_body().to_vec().unwrap();
                 Response::builder().body(Cursor::new(body)).unwrap()
             },
             3457,
@@ -69,7 +68,7 @@ fn client_server_fixed_body(c: &mut Criterion) {
 fn client_server_chunked_body(c: &mut Criterion) {
     c.bench_function("client_server_chunked_body", |b| {
         let uri = spawn_server_once(
-            |request| {
+            |mut request| {
                 let mut body = Vec::new();
                 request.body_mut().read_to_end(&mut body).unwrap();
                 Response::builder().body(io::empty()).unwrap()
