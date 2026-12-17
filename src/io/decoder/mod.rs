@@ -396,7 +396,11 @@ mod tests {
         let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (reader, _) = listener.accept().unwrap();
         writer.write_all(bytes).unwrap();
-        ConnectionReader::from_tcp(reader)
+        ConnectionReader::from_tcp(
+            reader,
+            #[cfg(feature = "server")]
+            None,
+        )
     }
 
     fn decode_request_body(request: RequestBuilder, bytes: &[u8]) -> Result<Request<ReceivedBody>> {
