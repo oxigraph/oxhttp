@@ -9,7 +9,7 @@ use crate::model::{
 use std::fmt;
 use std::io::{BufWriter, Cursor, Error, ErrorKind, Result, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
 use std::time::Duration;
 
@@ -57,6 +57,7 @@ type ConnectionHandler =
 impl Server {
     /// Builds a server that calls `on_request` for each request.
     ///
+    /// The request extensions contain a [`ConnectionWatch`].
     /// The server reads each response body on the same thread that calls the handler.
     #[inline]
     pub fn new<B: BodySource>(
@@ -197,8 +198,8 @@ fn accept_request<B: BodySource>(
 ) -> Result<()> {
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    let writer = stream.try_clone()?;
-    let mut reader = ConnectionReader::from_tcp(stream);
+    let writer = Arc::new(stream.try_clone()?);
+    let mut reader = ConnectionReader::from_tcp(stream, Some(Arc::clone(&writer)));
     loop {
         let request = match decode_request_headers(&mut reader, false) {
             Ok(request) => request,
@@ -245,6 +246,9 @@ fn accept_request<B: BodySource>(
         } else {
             None
         };
+        request
+            .extensions_mut()
+            .insert(ConnectionWatch(Arc::downgrade(&writer)));
         let response = on_request(request);
         let next_reader =
             returned_reader.and_then(|reader| reader.try_recv().ok()?.into_drained_reader());
@@ -355,6 +359,33 @@ fn build_text_response(status: StatusCode, text: String) -> Response<Cursor<Vec<
         .unwrap()
 }
 
+/// A nonblocking check for whether the peer has disconnected.
+///
+/// Get it from the server request with `request.extensions().get::<ConnectionWatch>()`.
+/// Cloning or retaining it does not keep the connection open.
+#[derive(Clone, Debug)]
+pub struct ConnectionWatch(Weak<TcpStream>);
+
+impl ConnectionWatch {
+    /// Returns true if the operating system reports that the socket is disconnected
+    /// or the socket has been dropped.
+    ///
+    /// A client that closes only its sending side can still receive a response.
+    /// A false result means the check found no confirmed disconnect. Detection
+    /// depends on the operating system and can miss even a fully closed client.
+    pub fn is_disconnected(&self) -> bool {
+        let Some(stream) = self.0.upgrade() else {
+            return true;
+        };
+        stream.peer_addr().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                ErrorKind::NotConnected | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            )
+        })
+    }
+}
+
 /// Dumb semaphore allowing to overflow capacity
 #[derive(Clone)]
 struct Semaphore {
@@ -405,6 +436,7 @@ impl Drop for SemaphoreGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::io::Read;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::thread::sleep;
@@ -587,20 +619,72 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     }
 
     #[test]
-    fn test_retained_request_body_closes_connection() -> Result<()> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let responses = serve_test_requests(
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd",
-            move |request| {
-                sender.try_send(request.into_body()).unwrap();
+    fn test_connection_watch_allows_client_write_half_close() -> Result<()> {
+        let response = test_exchange(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n",
+            |mut request| {
+                assert_eq!(
+                    request.body_mut().read(&mut [0]).unwrap_err().kind(),
+                    ErrorKind::ConnectionAborted
+                );
+                let watch = request.extensions().get::<ConnectionWatch>().unwrap();
+                assert!(!watch.is_disconnected());
                 Response::new(b"ok".as_slice())
             },
+            |client| client.shutdown(Shutdown::Write),
         )?;
+        assert!(response.ends_with("\r\n\r\nok"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_connection_watch_detects_reset() -> Result<()> {
+        let (client, stream) = tcp_pair()?;
+        stream.set_read_timeout(client.read_timeout()?)?;
+        let stream = Arc::new(stream);
+        let watch = ConnectionWatch(Arc::downgrade(&stream));
+
+        // On Linux, closing a socket with unread data sends a reset.
+        stream.as_ref().write_all(b"x")?;
+        assert_eq!(client.peek(&mut [0])?, 1);
+        drop(client);
+        assert_eq!(
+            stream.as_ref().read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
+        assert!(watch.is_disconnected());
+        Ok(())
+    }
+
+    #[test]
+    fn test_retained_request_body_closes_connection() -> Result<()> {
+        let (mut client, stream) = tcp_pair()?;
+        client.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd")?;
+        let retained = Cell::new(None);
+        accept_request(
+            stream,
+            &|mut request| {
+                let watch = request
+                    .extensions_mut()
+                    .remove::<ConnectionWatch>()
+                    .unwrap();
+                retained.set(Some((request.into_body(), watch)));
+                Response::new(b"ok".as_slice())
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )?;
+        let (body, watch) = retained.into_inner().unwrap();
+        assert!(!watch.is_disconnected());
+        let mut responses = String::new();
+        client.read_to_string(&mut responses)?;
         assert_eq!(
             responses,
             "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok"
         );
-        assert_eq!(receiver.try_recv().unwrap().to_string()?, "abcd");
+        assert_eq!(body.to_string()?, "abcd");
+        assert!(watch.is_disconnected());
         Ok(())
     }
 
@@ -654,11 +738,8 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
         exchange: impl FnOnce(&mut TcpStream) -> Result<()>,
     ) -> Result<String> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let mut client = TcpStream::connect(listener.local_addr()?)?;
-        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (mut client, stream) = tcp_pair()?;
         client.write_all(requests)?;
-        let (stream, _) = listener.accept()?;
         let server = ThreadBuilder::new().spawn(move || {
             accept_request(stream, &on_request, Some(Duration::from_secs(5)), None)
         })?;
@@ -667,6 +748,13 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         client.read_to_string(&mut responses)?;
         server.join().unwrap()?;
         Ok(responses)
+    }
+
+    fn tcp_pair() -> Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        Ok((client, listener.accept()?.0))
     }
 
     #[test]

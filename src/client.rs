@@ -251,7 +251,11 @@ impl Client {
                 encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
                     .into_inner()
                     .map_err(|e| e.into_error())?;
-            return decode_response(ConnectionReader::from_tcp(stream));
+            return decode_response(ConnectionReader::from_tcp(
+                stream,
+                #[cfg(feature = "server")]
+                None,
+            ));
         }
 
         #[cfg(feature = "native-tls")]
