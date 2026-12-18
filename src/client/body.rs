@@ -1,4 +1,4 @@
-use super::stream::ConnectionReader;
+use super::pool::Lease;
 use crate::io::decoder::{
     read_fixed_body, transfer_framing, unique_header, ChunkedDecoder, TransferFraming,
 };
@@ -7,7 +7,7 @@ use crate::model::{BodyFraming, BodySource, HeaderMap, HeaderValue};
 #[cfg(feature = "flate2")]
 use flate2::read::{DeflateDecoder, GzDecoder};
 use std::fmt;
-use std::io::{Read, Result, Take};
+use std::io::{BufRead, Read, Result};
 
 /// A body received in an HTTP response.
 ///
@@ -25,18 +25,40 @@ enum BodyKind {
 }
 
 impl ReceivedResponseBody {
-    pub(super) fn new(headers: &HeaderMap, reader: ConnectionReader) -> Result<Self> {
-        let reader = match transfer_framing(headers)? {
-            Some(TransferFraming::Fixed(total_len)) => BodyReader::Fixed {
-                content: reader.take(total_len),
-                total_len,
-            },
-            Some(TransferFraming::Chunked) => BodyReader::Chunked {
-                reader,
-                decoder: ChunkedDecoder::new(),
-            },
-            None => BodyReader::Empty,
+    pub(super) fn new(
+        headers: &HeaderMap,
+        lease: Lease,
+        bodyless: bool,
+        reusable: bool,
+    ) -> Result<Self> {
+        let framing = if bodyless {
+            Framing::Fixed {
+                total: 0,
+                remaining: 0,
+            }
+        } else {
+            match transfer_framing(headers)? {
+                Some(TransferFraming::Fixed(total)) => Framing::Fixed {
+                    total,
+                    remaining: total,
+                },
+                Some(TransferFraming::Chunked) => Framing::Chunked(ChunkedDecoder::new()),
+                None => Framing::UntilClose,
+            }
         };
+        let mut reader = BodyReader {
+            lease,
+            framing,
+            reusable,
+        };
+        if reader.len() == Some(0) {
+            reader.lease.finish(reusable);
+        }
+        if bodyless {
+            return Ok(Self {
+                kind: BodyKind::Plain(reader),
+            });
+        }
         let content_encoding = unique_header(headers, &CONTENT_ENCODING)?;
         let kind = match content_encoding.map(HeaderValue::as_bytes) {
             #[cfg(feature = "flate2")]
@@ -146,64 +168,117 @@ impl fmt::Debug for ReceivedResponseBody {
 }
 
 /// Reads the wire body up to its HTTP message boundary.
-enum BodyReader {
-    Empty,
-    Fixed {
-        content: Take<ConnectionReader>,
-        total_len: u64,
-    },
-    Chunked {
-        reader: ConnectionReader,
-        decoder: ChunkedDecoder,
-    },
+struct BodyReader {
+    lease: Lease,
+    framing: Framing,
+    reusable: bool,
+}
+
+enum Framing {
+    Fixed { total: u64, remaining: u64 },
+    Chunked(ChunkedDecoder),
+    UntilClose,
 }
 
 impl BodyReader {
-    #[inline]
     fn len(&self) -> Option<u64> {
-        match self {
-            Self::Empty => Some(0),
-            Self::Fixed { total_len, .. } => Some(*total_len),
-            Self::Chunked { .. } => None,
+        match self.framing {
+            Framing::Fixed { total, .. } => Some(total),
+            _ => None,
         }
     }
 
-    #[inline]
     fn trailers(&self) -> Option<&HeaderMap> {
-        match self {
-            Self::Empty | Self::Fixed { .. } => None,
-            Self::Chunked { decoder, .. } => decoder.trailers(),
+        match &self.framing {
+            Framing::Chunked(decoder) => decoder.trailers(),
+            _ => None,
         }
     }
 
-    #[inline]
     fn framing(&self) -> BodyFraming<'_> {
-        match self {
-            Self::Empty => BodyFraming::Fixed(0),
-            Self::Fixed { content, .. } => BodyFraming::Fixed(content.limit()),
-            Self::Chunked { decoder, .. } => BodyFraming::Chunked {
-                trailers: decoder.trailers(),
+        match self.framing {
+            Framing::Fixed { remaining, .. } => BodyFraming::Fixed(remaining),
+            _ => BodyFraming::Chunked {
+                trailers: self.trailers(),
             },
         }
     }
 
-    #[inline]
     fn debug_fields(&self, debug: &mut fmt::DebugStruct<'_, '_>) {
-        match self {
-            Self::Empty => debug.field("content-length", &0),
-            Self::Fixed { total_len, .. } => debug.field("content-length", total_len),
-            Self::Chunked { .. } => debug.field("transfer-encoding", &"chunked"),
+        match self.framing {
+            Framing::Fixed { total, .. } => debug.field("content-length", &total),
+            Framing::Chunked(_) => debug.field("transfer-encoding", &"chunked"),
+            Framing::UntilClose => debug,
         };
     }
 }
 
 impl Read for BodyReader {
-    #[inline]
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self {
-            Self::Empty => Ok(0),
-            Self::Fixed { content, total_len } => read_fixed_body(content, *total_len, buf),
-            Self::Chunked { reader, decoder } => decoder.read(reader, buf),
+        let Some(reader) = self.lease.reader_mut() else {
+            return Ok(0);
+        };
+        let (result, complete) = match &mut self.framing {
+            Framing::Fixed { total, remaining } => {
+                let mut limited = reader.take(*remaining);
+                let result = read_fixed_body(&mut limited, *total, buf);
+                *remaining = limited.limit();
+                (result, *remaining == 0)
+            }
+            Framing::Chunked(decoder) => {
+                let result = decoder.read(reader, buf);
+                (result, decoder.trailers().is_some())
+            }
+            Framing::UntilClose => {
+                let result = reader.read(buf);
+                (result, false)
+            }
+        };
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+        {
+            if matches!(self.framing, Framing::Chunked(_)) {
+                // A framing read may have consumed data before the interruption.
+                self.lease.finish(false);
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+            return result;
+        }
+        if result.is_err() || complete || matches!(result, Ok(0)) && !buf.is_empty() {
+            self.lease.finish(complete && self.reusable);
+        }
+        result
+    }
+}
+
+impl Drop for BodyReader {
+    fn drop(&mut self) {
+        if !self.reusable {
+            return;
+        }
+        let Some(reader) = self.lease.reader_mut() else {
+            return;
+        };
+        // Drain only buffered bytes. In particular, never wait on a dropped body.
+        let mut buffered = reader.buffer();
+        let drained = match &mut self.framing {
+            Framing::Fixed { remaining, .. } => *remaining == buffered.len() as u64,
+            Framing::Chunked(decoder) => {
+                let mut discard = [0; 4096];
+                loop {
+                    match decoder.read(&mut buffered, &mut discard) {
+                        Ok(0) => break buffered.is_empty(),
+                        Ok(_) => {}
+                        Err(_) => break false,
+                    }
+                }
+            }
+            Framing::UntilClose => false,
+        };
+        if drained {
+            reader.consume(reader.buffer().len());
+            self.lease.finish(true);
         }
     }
 }
