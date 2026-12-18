@@ -1,7 +1,10 @@
 use codspeed_criterion_compat::{criterion_group, criterion_main, Criterion};
 use http::{HeaderMap, HeaderValue};
-use oxhttp::model::{BodyFraming, BodySource, ReceivedBody, Request, Response, StatusCode, Uri};
-use oxhttp::{Client, Server};
+use oxhttp::client::Client;
+use oxhttp::model::{
+    BodyFraming, BodySource, ReceivedRequestBody, Request, Response, StatusCode, Uri,
+};
+use oxhttp::server::Server;
 use std::cmp::min;
 use std::collections::HashSet;
 use std::io::{self, Cursor, Read};
@@ -9,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Mutex, OnceLock};
 
 fn spawn_server_once<B: BodySource>(
-    on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
+    on_request: impl Fn(Request<ReceivedRequestBody>) -> Response<B> + Send + Sync + 'static,
     port: u16,
 ) -> Uri {
     static SERVERS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();

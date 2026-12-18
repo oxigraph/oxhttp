@@ -1,12 +1,7 @@
-mod decoder;
-mod encoder;
-mod stream;
+//! Shared HTTP wire-format helpers.
 
-#[cfg(feature = "server")]
-pub(crate) use decoder::PendingContinue;
-pub use decoder::{decode_request_body, decode_request_headers, decode_response, ReceivedBody};
-pub use encoder::{encode_request, encode_response};
-pub(super) use stream::ConnectionReader;
+pub(crate) mod decoder;
+pub(crate) mod encoder;
 
 /// Capacity for buffers.
 ///
