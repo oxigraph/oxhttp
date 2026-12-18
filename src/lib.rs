@@ -12,11 +12,13 @@
 )]
 
 #[cfg(feature = "client")]
-mod client;
+pub mod client;
+#[cfg(any(feature = "client", feature = "server"))]
 mod io;
 pub mod model;
 #[cfg(feature = "server")]
-mod server;
+pub mod server;
+#[cfg(any(feature = "client", feature = "server"))]
 mod utils;
 
 #[cfg(feature = "client")]

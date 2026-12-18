@@ -15,7 +15,7 @@ rust-version = "1.74"
 
 [dependencies]
 flate2 = { version = "1", optional = true }
-http = "1.1"
+http = "1.5"
 httparse = "1.8"
 url = { version = "2.4", optional = true }
 native-tls = { version = "0.2.11", optional = true }

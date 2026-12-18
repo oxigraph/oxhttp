@@ -1,12 +1,21 @@
+//! Blocking HTTP client with optional TLS support.
+
 #![allow(unreachable_code, clippy::needless_return)]
 
-use crate::io::{decode_response, encode_request, ConnectionReader, BUFFER_CAPACITY};
+pub(crate) mod body;
+mod decoder;
+mod encoder;
+mod stream;
+
+use self::decoder::decode_response;
+use self::encoder::send_request;
+use self::stream::ConnectionReader;
 use crate::model::header::{
     InvalidHeaderValue, ACCEPT_ENCODING, CONNECTION, LOCATION, RANGE, USER_AGENT,
 };
 use crate::model::uri::Scheme;
 use crate::model::{
-    BodySource, HeaderValue, Method, ReceivedBody, Request, Response, StatusCode, Uri,
+    BodySource, HeaderValue, Method, ReceivedResponseBody, Request, Response, StatusCode, Uri,
 };
 use crate::utils::{invalid_data_error, invalid_input_error};
 use http::Version;
@@ -44,7 +53,7 @@ use rustls_pki_types::ServerName;
     not(feature = "native-tls")
 ))]
 use rustls_platform_verifier::ConfigVerifierExt;
-use std::io::{BufWriter, Error, ErrorKind, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(all(
     any(
@@ -158,7 +167,10 @@ impl Client {
     }
 
     /// Sends a request and returns its response with a streaming body.
-    pub fn request(&self, request: Request<impl BodySource>) -> Result<Response<ReceivedBody>> {
+    pub fn request(
+        &self,
+        request: Request<impl BodySource>,
+    ) -> Result<Response<ReceivedResponseBody>> {
         let (mut parts, body) = request.into_parts();
         let mut body = Some(body);
         // Loops the number of allowed redirections + 1
@@ -208,7 +220,7 @@ impl Client {
     fn single_request(
         &self,
         request: &mut Request<impl BodySource>,
-    ) -> Result<Response<ReceivedBody>> {
+    ) -> Result<Response<ReceivedResponseBody>> {
         // Additional headers
         {
             let request_version = request.version();
@@ -247,15 +259,8 @@ impl Client {
         if *scheme == Scheme::HTTP {
             let addresses = get_and_validate_socket_addresses(request.uri(), 80)?;
             let stream = self.connect(&addresses)?;
-            let stream =
-                encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
-                    .into_inner()
-                    .map_err(|e| e.into_error())?;
-            return decode_response(ConnectionReader::from_tcp(
-                stream,
-                #[cfg(feature = "server")]
-                None,
-            ));
+            let stream = send_request(request, stream)?;
+            return decode_response(ConnectionReader::from_tcp(stream));
         }
 
         #[cfg(feature = "native-tls")]
@@ -271,10 +276,7 @@ impl Client {
                 })
                 .connect(host, stream)
                 .map_err(Error::other)?;
-            let stream =
-                encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
-                    .into_inner()
-                    .map_err(|e| e.into_error())?;
+            let stream = send_request(request, stream)?;
             return decode_response(ConnectionReader::from_tls(stream));
         }
         #[cfg(all(
@@ -319,10 +321,7 @@ impl Client {
             let connection =
                 ClientConnection::new(Arc::clone(rustls_config), dns_name).map_err(Error::other)?;
             let stream = StreamOwned::new(connection, self.connect(&addresses)?);
-            let stream =
-                encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
-                    .into_inner()
-                    .map_err(|e| e.into_error())?;
+            let stream = send_request(request, stream)?;
             return decode_response(ConnectionReader::from_tls(stream));
         }
 

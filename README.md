@@ -35,7 +35,9 @@ to enable them. The client does not currently support authentication, HSTS, or p
 Example:
 
 ```rust no_run
-use oxhttp::Client;
+# #[cfg(feature = "client")]
+# fn main() {
+use oxhttp::client::Client;
 use oxhttp::model::header::CONTENT_TYPE;
 use oxhttp::model::{Request, StatusCode};
 
@@ -52,6 +54,9 @@ assert_eq!(response.status(), StatusCode::OK);
 assert_eq!(response.headers().get(CONTENT_TYPE).unwrap(), "text/html");
 
 let _body = response.into_body().to_string().unwrap();
+# }
+# #[cfg(not(feature = "client"))]
+# fn main() {}
 ```
 
 ## Server
@@ -59,12 +64,15 @@ let _body = response.into_body().to_string().unwrap();
 OxHTTP provides [a threaded HTTP server](https://docs.rs/oxhttp/latest/oxhttp/struct.Server.html).
 The server starts one thread per connection. It is still a work in progress; use it with care and place it behind a
 reverse proxy when exposing it to untrusted traffic.
+Server handlers receive requests with a streaming `oxhttp::model::ReceivedRequestBody`.
 
 Example:
 
 ```rust no_run
-use oxhttp::Server;
+# #[cfg(feature = "server")]
+# fn main() {
 use oxhttp::model::{Response, StatusCode};
+use oxhttp::server::Server;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
@@ -90,6 +98,9 @@ server = server.with_global_timeout(Duration::from_secs(10));
 server = server.with_max_concurrent_connections(128);
 // Spawn the server and wait for it to terminate.
 server.spawn().unwrap().join().unwrap();
+# }
+# #[cfg(not(feature = "server"))]
+# fn main() {}
 ```
 
 ## License

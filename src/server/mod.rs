@@ -1,13 +1,20 @@
-use crate::io::{
-    decode_request_body, decode_request_headers, encode_response, ConnectionReader,
-    PendingContinue, BUFFER_CAPACITY,
-};
+//! Blocking HTTP server.
+
+pub(crate) mod body;
+mod decoder;
+pub(crate) mod encoder;
+mod stream;
+
+use self::decoder::{decode_request_body, decode_request_headers};
+use self::encoder::encode_response;
+use self::stream::{FinalResponseWriter, PendingContinue};
+use crate::io::BUFFER_CAPACITY;
 use crate::model::header::{InvalidHeaderValue, CONNECTION, CONTENT_TYPE, EXPECT, SERVER};
 use crate::model::{
-    BodySource, HeaderMap, HeaderValue, ReceivedBody, Request, Response, StatusCode, Version,
+    BodySource, HeaderMap, HeaderValue, ReceivedRequestBody, Request, Response, StatusCode, Version,
 };
 use std::fmt;
-use std::io::{BufWriter, Cursor, Error, ErrorKind, Result, Write};
+use std::io::{BufReader, BufWriter, Cursor, Error, ErrorKind, Result, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
@@ -61,7 +68,7 @@ impl Server {
     /// The server reads each response body on the same thread that calls the handler.
     #[inline]
     pub fn new<B: BodySource>(
-        on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
+        on_request: impl Fn(Request<ReceivedRequestBody>) -> Response<B> + Send + Sync + 'static,
     ) -> Self {
         Self {
             serve_connection: Arc::new(move |stream, timeout, server| {
@@ -192,16 +199,16 @@ impl ListeningServer {
 
 fn accept_request<B: BodySource>(
     stream: TcpStream,
-    on_request: &impl Fn(Request<ReceivedBody>) -> Response<B>,
+    on_request: &impl Fn(Request<ReceivedRequestBody>) -> Response<B>,
     timeout: Option<Duration>,
     server: Option<&HeaderValue>,
 ) -> Result<()> {
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
     let writer = Arc::new(stream.try_clone()?);
-    let mut reader = ConnectionReader::from_tcp(stream, Some(Arc::clone(&writer)));
+    let mut reader = BufReader::with_capacity(BUFFER_CAPACITY, stream);
     loop {
-        let request = match decode_request_headers(&mut reader, false) {
+        let request = match decode_request_headers(&mut reader) {
             Ok(request) => request,
             Err(error) => {
                 return if error.kind() == ErrorKind::ConnectionAborted {
@@ -212,7 +219,7 @@ fn accept_request<B: BodySource>(
             }
         };
         let mut expect_continue = false;
-        for expectation in parse_expect(request.headers_ref().unwrap()) {
+        for expectation in parse_expect(request.headers()) {
             if !expectation.eq_ignore_ascii_case(b"100-continue") {
                 return write_response(
                     &writer,
@@ -231,7 +238,7 @@ fn accept_request<B: BodySource>(
             expect_continue = true;
         }
 
-        let mut request = match decode_request_body(request, reader) {
+        let mut request = match decode_request_body(request, reader, Arc::clone(&writer)) {
             Ok(request) => request,
             Err(error) => return write_response(&writer, build_error(error), server, true, None),
         };
@@ -318,26 +325,6 @@ fn write_response(
         close,
     )?
     .flush()
-}
-
-struct FinalResponseWriter<'a, W> {
-    stream: W,
-    pending_continue: Option<&'a PendingContinue>,
-}
-
-impl<W: Write> Write for FinalResponseWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        if let Some(pending) = self.pending_continue {
-            // Wait if a body read is already sending 100 Continue.
-            pending.finish(|| Ok(()))?;
-            self.pending_continue = None;
-        }
-        self.stream.write(buf)
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        self.stream.flush()
-    }
 }
 
 fn build_error(error: Error) -> Response<Cursor<Vec<u8>>> {
@@ -728,14 +715,14 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
     fn serve_test_requests<B: BodySource>(
         requests: &[u8],
-        on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
+        on_request: impl Fn(Request<ReceivedRequestBody>) -> Response<B> + Send + Sync + 'static,
     ) -> Result<String> {
         test_exchange(requests, on_request, |_| Ok(()))
     }
 
     fn test_exchange<B: BodySource>(
         requests: &[u8],
-        on_request: impl Fn(Request<ReceivedBody>) -> Response<B> + Send + Sync + 'static,
+        on_request: impl Fn(Request<ReceivedRequestBody>) -> Response<B> + Send + Sync + 'static,
         exchange: impl FnOnce(&mut TcpStream) -> Result<()>,
     ) -> Result<String> {
         let (mut client, stream) = tcp_pair()?;
