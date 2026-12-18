@@ -1,3 +1,4 @@
+use super::decoder::has_connection_token;
 use crate::io::encoder::{encode_body, encode_headers, serialize_version};
 use crate::io::BUFFER_CAPACITY;
 use crate::model::{BodySource, Method, Request};
@@ -52,7 +53,9 @@ fn encode_request<W: Write>(request: &mut Request<impl BodySource>, mut writer: 
         write!(writer, "host: {host}\r\n")?;
     }
 
-    // headers
+    if has_connection_token(request.headers(), "close") {
+        writer.write_all(b"connection: close\r\n")?;
+    }
     encode_headers(request.headers(), &mut writer)?;
 
     // body with content-length if existing
@@ -73,7 +76,7 @@ fn does_request_must_include_body(method: &Method) -> bool {
 mod tests {
     use super::*;
     use crate::model::header::{ACCEPT, CONTENT_LANGUAGE};
-    use crate::model::{BodyFraming, HeaderMap, HeaderValue, Version};
+    use crate::model::{BodyFraming, HeaderMap, HeaderValue};
     use std::io::{empty, Cursor, Read};
     use std::str;
 
@@ -165,19 +168,6 @@ mod tests {
             "POST /foo/bar?query HTTP/1.1\r\nhost: example.com\r\ntransfer-encoding: chunked\r\n\r\nC\r\ntestbodybody\r\n0\r\ncontent-language: foo\r\n\r\n"
         );
         Ok(())
-    }
-
-    #[test]
-    fn http_2_not_serializable() {
-        assert!(encode_request(
-            &mut Request::builder()
-                .uri("http://example.com/")
-                .version(Version::HTTP_2)
-                .body(empty())
-                .unwrap(),
-            &mut Vec::new()
-        )
-        .is_err());
     }
 
     struct SimpleTrailers {

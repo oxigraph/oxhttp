@@ -1,6 +1,7 @@
 use crate::io::BUFFER_CAPACITY;
-use std::io::{BufRead, BufReader, Read, Result};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Result, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
 #[cfg(feature = "native-tls")]
 type TlsStream = native_tls::TlsStream<TcpStream>;
@@ -60,6 +61,51 @@ macro_rules! delegate_reader {
             ConnectionReader::Tls(reader) => reader.$method($($arg),*),
         }
     };
+}
+
+impl ConnectionReader {
+    pub(super) fn writer(&mut self) -> &mut dyn Write {
+        delegate_reader!(self, get_mut)
+    }
+
+    pub(super) fn buffer(&self) -> &[u8] {
+        delegate_reader!(self, buffer)
+    }
+
+    pub(super) fn is_idle_tcp_usable(&self) -> bool {
+        #[allow(unreachable_patterns)] // TLS is feature-gated.
+        let socket = match self {
+            Self::Tcp(reader) => reader.get_ref(),
+            // TLS sockets can have readable protocol records while idle.
+            _ => return true,
+        };
+        if socket.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let result = socket.peek(&mut [0]);
+        socket.set_nonblocking(false).is_ok()
+            && matches!(result, Err(error) if error.kind() == ErrorKind::WouldBlock)
+    }
+
+    pub(super) fn set_timeouts(&self, timeout: Option<Duration>) -> Result<()> {
+        let socket = self.tcp_stream();
+        socket.set_read_timeout(timeout)?;
+        socket.set_write_timeout(timeout)
+    }
+
+    pub(super) fn tcp_stream(&self) -> &TcpStream {
+        match self {
+            Self::Tcp(reader) => reader.get_ref(),
+            #[cfg(any(
+                feature = "native-tls",
+                feature = "rustls-aws-lc-webpki",
+                feature = "rustls-ring-webpki",
+                feature = "rustls-aws-lc-native",
+                feature = "rustls-ring-native"
+            ))]
+            Self::Tls(reader) => reader.get_ref().get_ref(),
+        }
+    }
 }
 
 impl Read for ConnectionReader {

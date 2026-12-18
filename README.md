@@ -30,7 +30,12 @@ contexts.
 
 HTTPS requires one of the optional TLS features listed above. Redirects are not followed by default; use
 [`Client::with_redirection_limit`](https://docs.rs/oxhttp/latest/oxhttp/struct.Client.html#method.with_redirection_limit)
-to enable them. The client does not currently support authentication, HSTS, or persistent connections.
+to enable them. The client does not currently support authentication or HSTS.
+
+Requests on the same client share a pool with up to 64 connections in total and 8 per origin.
+The client serves the oldest request whose origin can take a connection and evicts connections
+after 30 seconds idle. Reading a response to completion lets the client reuse its HTTP/1.1
+connection. Dropping the body can also allow reuse when the remaining response is already buffered.
 
 Example:
 

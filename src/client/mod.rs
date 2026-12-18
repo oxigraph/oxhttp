@@ -5,17 +5,18 @@
 pub(crate) mod body;
 mod decoder;
 mod encoder;
+mod pool;
 mod stream;
 
-use self::decoder::decode_response;
+use self::decoder::{decode_response, has_connection_token};
 use self::encoder::send_request;
+use self::pool::{Lease, Origin, Pool};
 use self::stream::ConnectionReader;
-use crate::model::header::{
-    InvalidHeaderValue, ACCEPT_ENCODING, CONNECTION, LOCATION, RANGE, USER_AGENT,
-};
+use crate::model::header::{InvalidHeaderValue, ACCEPT_ENCODING, LOCATION, RANGE, USER_AGENT};
 use crate::model::uri::Scheme;
 use crate::model::{
-    BodySource, HeaderValue, Method, ReceivedResponseBody, Request, Response, StatusCode, Uri,
+    BodyFraming, BodySource, HeaderValue, Method, ReceivedResponseBody, Request, Response,
+    StatusCode, Uri,
 };
 use crate::utils::{invalid_data_error, invalid_input_error};
 use http::Version;
@@ -53,8 +54,9 @@ use rustls_pki_types::ServerName;
     not(feature = "native-tls")
 ))]
 use rustls_platform_verifier::ConfigVerifierExt;
+use std::borrow::Cow;
 use std::io::{Error, ErrorKind, Result};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(all(
     any(
         feature = "rustls-aws-lc-webpki",
@@ -106,7 +108,9 @@ use webpki_roots::TLS_SERVER_ROOTS;
 ///
 /// The client does not follow redirections by default. Use [`Client::with_redirection_limit`] to set a limit to the number of consecutive redirections the server should follow.
 ///
-/// Missing: HSTS support, authentication and keep alive.
+/// Requests on the same client share a connection pool.
+///
+/// Missing: HSTS support and authentication.
 ///
 /// ```
 /// use http::header::CONTENT_TYPE;
@@ -122,7 +126,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 /// )?;
 /// assert_eq!(response.status(), StatusCode::OK);
 /// assert_eq!(
-///     response.headers().get(CONTENT_TYPE).unwrap(),
+///     response.headers()["content-type"],
 ///     "text/html; charset=utf-8"
 /// );
 /// let body = response.into_body().to_string()?;
@@ -130,6 +134,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 /// ```
 #[derive(Default)]
 pub struct Client {
+    pool: Pool,
     timeout: Option<Duration>,
     user_agent: Option<HeaderValue>,
     redirection_limit: usize,
@@ -141,7 +146,7 @@ impl Client {
         Self::default()
     }
 
-    /// Sets the global timeout value (applies to both read, write and connection).
+    /// Sets the timeout for pool acquisition, connecting, and individual I/O operations.
     #[inline]
     pub fn with_global_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
@@ -221,64 +226,75 @@ impl Client {
         &self,
         request: &mut Request<impl BodySource>,
     ) -> Result<Response<ReceivedResponseBody>> {
-        // Additional headers
-        {
-            let request_version = request.version();
-            let headers = request.headers_mut();
-            if request_version >= Version::HTTP_11 {
-                headers.insert(CONNECTION, HeaderValue::from_static("close"));
-            }
-            if let Some(user_agent) = &self.user_agent {
-                headers
-                    .entry(USER_AGENT)
-                    .or_insert_with(|| user_agent.clone());
-            }
-            if cfg!(feature = "flate2") && !headers.contains_key(RANGE) {
-                headers
-                    .entry(ACCEPT_ENCODING)
-                    .or_insert_with(|| HeaderValue::from_static("gzip,deflate"));
-            }
+        let version = request.version();
+        if !matches!(version, Version::HTTP_10 | Version::HTTP_11) {
+            return Err(invalid_input_error(format!(
+                "Unsupported HTTP version {version:?}"
+            )));
+        }
+        let keep_alive =
+            version == Version::HTTP_11 && !has_connection_token(request.headers(), "close");
+        let headers = request.headers_mut();
+        if let Some(user_agent) = &self.user_agent {
+            headers
+                .entry(USER_AGENT)
+                .or_insert_with(|| user_agent.clone());
+        }
+        if cfg!(feature = "flate2") && !headers.contains_key(RANGE) {
+            headers
+                .entry(ACCEPT_ENCODING)
+                .or_insert_with(|| HeaderValue::from_static("gzip,deflate"));
         }
 
-        #[cfg(any(
-            feature = "rustls-aws-lc-webpki",
-            feature = "rustls-ring-webpki",
-            feature = "rustls-aws-lc-native",
-            feature = "rustls-ring-native",
-            feature = "native-tls"
-        ))]
-        let host = request
-            .uri()
-            .host()
-            .ok_or_else(|| invalid_input_error("No host provided"))?;
-
-        let scheme = request.uri().scheme().ok_or_else(|| {
-            invalid_input_error(format!("A URI scheme must be set, found {}", request.uri()))
-        })?;
-
-        if *scheme == Scheme::HTTP {
-            let addresses = get_and_validate_socket_addresses(request.uri(), 80)?;
-            let stream = self.connect(&addresses)?;
-            let stream = send_request(request, stream)?;
-            return decode_response(ConnectionReader::from_tcp(stream));
-        }
-
-        #[cfg(feature = "native-tls")]
-        if *scheme == Scheme::HTTPS {
-            static TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
-
-            let addresses = get_and_validate_socket_addresses(request.uri(), 443)?;
-            let stream = self.connect(&addresses)?;
-            let stream = TLS_CONNECTOR
-                .get_or_init(|| match TlsConnector::new() {
-                    Ok(connector) => connector,
-                    Err(e) => panic!("Error while loading TLS configuration: {}", e), // TODO: use get_or_try_init
+        let mut retried = false;
+        loop {
+            let origin = Origin::from_uri(request.uri())?;
+            let mut lease = self.pool.acquire(&origin, self.timeout)?;
+            let reused = lease.prepare(self.timeout, || self.open_connection(&origin))?;
+            // A streaming request body cannot be replayed after an ambiguous failure.
+            let retry = reused
+                && !retried
+                && request.method().is_idempotent()
+                && matches!(request.body().framing(), BodyFraming::Fixed(0));
+            let result = Self::send_on_connection(request, lease, keep_alive);
+            if retry
+                && result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.kind(),
+                        ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::NotConnected
+                            | ErrorKind::UnexpectedEof
+                    )
                 })
-                .connect(host, stream)
-                .map_err(Error::other)?;
-            let stream = send_request(request, stream)?;
-            return decode_response(ConnectionReader::from_tls(stream));
+            {
+                retried = true;
+            } else {
+                return result;
+            }
         }
+    }
+
+    fn send_on_connection(
+        request: &mut Request<impl BodySource>,
+        mut lease: Lease,
+        keep_alive: bool,
+    ) -> Result<Response<ReceivedResponseBody>> {
+        send_request(request, lease.reader_mut().unwrap().writer())?;
+        decode_response(lease, request.method(), keep_alive)
+    }
+
+    fn open_connection(&self, origin: &Origin<'_>) -> Result<ConnectionReader> {
+        let stream = self.connect_tcp(origin)?;
+        if !origin.secure {
+            return Ok(ConnectionReader::from_tcp(stream));
+        }
+        #[cfg(feature = "native-tls")]
+        return native_tls_connector()?
+            .connect(&origin.host, stream)
+            .map(ConnectionReader::from_tls)
+            .map_err(Error::other);
         #[cfg(all(
             any(
                 feature = "rustls-aws-lc-webpki",
@@ -288,62 +304,30 @@ impl Client {
             ),
             not(feature = "native-tls")
         ))]
-        if *scheme == Scheme::HTTPS {
-            static RUSTLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-
-            // TODO: use get_or_try_init
-            #[cfg(any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native"))]
-            let rustls_config = RUSTLS_CONFIG.get_or_init(|| {
-                Arc::new(
-                    ClientConfig::with_platform_verifier()
-                        .expect("Failed to load the certificate needed to build TLS configuration"),
-                )
-            });
-            #[cfg(all(
-                any(feature = "rustls-aws-lc-webpki", feature = "rustls-ring-webpki"),
-                not(feature = "rustls-aws-lc-native"),
-                not(feature = "rustls-ring-native")
-            ))]
-            let rustls_config = RUSTLS_CONFIG.get_or_init(|| {
-                #[allow(deprecated)] // TODO: use better ClientConfig API
-                Arc::new(
-                    ClientConfig::builder()
-                        .with_root_certificates(RootCertStore {
-                            roots: TLS_SERVER_ROOTS.to_vec(),
-                        })
-                        .with_no_client_auth(),
-                )
-            });
-            let addresses = get_and_validate_socket_addresses(request.uri(), 443)?;
-            let dns_name = ServerName::try_from(host)
+        {
+            let server_name = ServerName::try_from(origin.host.as_ref())
                 .map_err(invalid_input_error)?
                 .to_owned();
-            let connection =
-                ClientConnection::new(Arc::clone(rustls_config), dns_name).map_err(Error::other)?;
-            let stream = StreamOwned::new(connection, self.connect(&addresses)?);
-            let stream = send_request(request, stream)?;
-            return decode_response(ConnectionReader::from_tls(stream));
+            let connection = ClientConnection::new(Arc::clone(rustls_config()), server_name)
+                .map_err(Error::other)?;
+            return Ok(ConnectionReader::from_tls(StreamOwned::new(
+                connection, stream,
+            )));
         }
-
         #[cfg(not(any(
+            feature = "native-tls",
             feature = "rustls-aws-lc-webpki",
             feature = "rustls-ring-webpki",
             feature = "rustls-aws-lc-native",
-            feature = "rustls-ring-native",
-            feature = "native-tls"
+            feature = "rustls-ring-native"
         )))]
-        if *scheme == Scheme::HTTPS {
-            return Err(invalid_input_error("HTTPS is not supported by the client. You should enable the `native-tls` or `rustls` feature of the `oxhttp` crate"));
-        }
-
-        Err(invalid_input_error(format!(
-            "Not supported URL scheme: {scheme}"
-        )))
+        Err(https_disabled())
     }
 
-    fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream> {
+    fn connect_tcp(&self, origin: &Origin<'_>) -> Result<TcpStream> {
+        let addresses = (origin.host.as_ref(), origin.port);
         let stream = if let Some(timeout) = self.timeout {
-            Self::connect_timeout(addresses, timeout)
+            Self::connect_timeout(addresses.to_socket_addrs()?, timeout)
         } else {
             TcpStream::connect(addresses)
         }?;
@@ -353,13 +337,16 @@ impl Client {
         Ok(stream)
     }
 
-    fn connect_timeout(addresses: &[SocketAddr], timeout: Duration) -> Result<TcpStream> {
+    fn connect_timeout(
+        addresses: impl Iterator<Item = SocketAddr>,
+        timeout: Duration,
+    ) -> Result<TcpStream> {
         let mut error = Error::new(
             ErrorKind::InvalidInput,
             "Not able to resolve the provide addresses",
         );
         for address in addresses {
-            match TcpStream::connect_timeout(address, timeout) {
+            match TcpStream::connect_timeout(&address, timeout) {
                 Ok(stream) => return Ok(stream),
                 Err(e) => error = e,
             }
@@ -378,21 +365,119 @@ const BAD_PORTS: [u16; 80] = [
     6697, 10080,
 ];
 
-fn get_and_validate_socket_addresses(uri: &Uri, default_port: u16) -> Result<Vec<SocketAddr>> {
-    let host = uri
-        .host()
-        .ok_or_else(|| invalid_input_error(format!("No host in request URL {uri}")))?;
-    let port = uri.port_u16().unwrap_or(default_port);
-    let addresses = (host, port).to_socket_addrs()?.collect::<Vec<_>>();
-    for address in &addresses {
-        if BAD_PORTS.binary_search(&address.port()).is_ok() {
+impl<'a> Origin<'a> {
+    fn from_uri(uri: &'a Uri) -> Result<Self> {
+        let secure = match uri.scheme() {
+            Some(scheme) if *scheme == Scheme::HTTP => false,
+            Some(scheme) if *scheme == Scheme::HTTPS => true,
+            Some(scheme) => {
+                return Err(invalid_input_error(format!(
+                    "Not supported URL scheme: {scheme}"
+                )))
+            }
+            None => {
+                return Err(invalid_input_error(format!(
+                    "A URI scheme must be set, found {uri}"
+                )))
+            }
+        };
+        #[cfg(not(any(
+            feature = "native-tls",
+            feature = "rustls-aws-lc-webpki",
+            feature = "rustls-ring-webpki",
+            feature = "rustls-aws-lc-native",
+            feature = "rustls-ring-native"
+        )))]
+        if secure {
+            return Err(https_disabled());
+        }
+        let authority = uri
+            .authority()
+            .ok_or_else(|| invalid_input_error(format!("No host in request URL {uri}")))?;
+        if authority.as_str().contains('@') {
+            return Err(invalid_input_error(
+                "Username and password are not allowed in HTTP URLs",
+            ));
+        }
+        let uri_host = authority.host();
+        let host = if let Some(ip) = uri_host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+        {
+            Cow::Owned(
+                ip.parse::<Ipv6Addr>()
+                    .map_err(invalid_input_error)?
+                    .to_string(),
+            )
+        } else if uri_host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(uri_host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(uri_host)
+        };
+        let port = if authority.as_str() == uri_host {
+            if secure {
+                443
+            } else {
+                80
+            }
+        } else {
+            authority
+                .port_u16()
+                .ok_or_else(|| invalid_input_error("Invalid port in request URL"))?
+        };
+        if BAD_PORTS.binary_search(&port).is_ok() {
             return Err(invalid_input_error(format!(
-                "The port {} is not allowed for HTTP(S) because it is dedicated to an other use",
-                address.port()
+                "The port {port} is not allowed for HTTP(S)"
             )));
         }
+        Ok(Self { secure, host, port })
     }
-    Ok(addresses)
+}
+
+#[cfg(not(any(
+    feature = "native-tls",
+    feature = "rustls-aws-lc-webpki",
+    feature = "rustls-ring-webpki",
+    feature = "rustls-aws-lc-native",
+    feature = "rustls-ring-native"
+)))]
+fn https_disabled() -> Error {
+    invalid_input_error("HTTPS requires a TLS feature of the oxhttp crate")
+}
+
+#[cfg(feature = "native-tls")]
+fn native_tls_connector() -> Result<&'static TlsConnector> {
+    static CONNECTOR: OnceLock<Result<TlsConnector>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| TlsConnector::new().map_err(Error::other))
+        .as_ref()
+        .map_err(|error| Error::new(error.kind(), error.to_string()))
+}
+
+#[cfg(all(
+    any(
+        feature = "rustls-aws-lc-webpki",
+        feature = "rustls-ring-webpki",
+        feature = "rustls-aws-lc-native",
+        feature = "rustls-ring-native"
+    ),
+    not(feature = "native-tls")
+))]
+fn rustls_config() -> &'static Arc<ClientConfig> {
+    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        #[cfg(any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native"))]
+        let config = ClientConfig::with_platform_verifier()
+            .expect("Failed to load the certificate needed to build TLS configuration");
+        #[cfg(not(any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native")))]
+        #[allow(deprecated)] // TODO: use better ClientConfig API
+        let config = ClientConfig::builder()
+            .with_root_certificates(RootCertStore {
+                roots: TLS_SERVER_ROOTS.to_vec(),
+            })
+            .with_no_client_auth();
+        Arc::new(config)
+    })
 }
 
 fn join_urls(base: &Uri, relative: &str) -> Result<Uri> {
@@ -424,75 +509,19 @@ fn join_urls(base: &Uri, relative: &str) -> Result<Uri> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::header::CONTENT_TYPE;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
-    fn test_http_get_ok() -> Result<()> {
+    fn rejects_disallowed_urls() {
         let client = Client::new();
-        let response = client.request(
-            Request::builder()
-                .uri("http://example.com")
-                .body(std::io::empty())
-                .unwrap(),
-        )?;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(CONTENT_TYPE).unwrap(),
-            "text/html; charset=utf-8"
-        );
-        let body = response.into_body().to_string()?;
-        assert!(body.contains("<html"));
-        Ok(())
-    }
-
-    #[test]
-    fn test_http_get_ok_with_user_agent_and_timeout() -> Result<()> {
-        let client = Client::new()
-            .with_user_agent("OxHTTP/1.0")
-            .unwrap()
-            .with_global_timeout(Duration::from_secs(5));
-        let response = client.request(
-            Request::builder()
-                .uri("http://example.com")
-                .body(std::io::empty())
-                .unwrap(),
-        )?;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(CONTENT_TYPE).unwrap(),
-            "text/html; charset=utf-8"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_http_get_ok_explicit_port() -> Result<()> {
-        let client = Client::new();
-        let response = client.request(
-            Request::builder()
-                .uri("http://example.com:80")
-                .body(std::io::empty())
-                .unwrap(),
-        )?;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(CONTENT_TYPE).unwrap(),
-            "text/html; charset=utf-8"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_http_wrong_port() {
-        let client = Client::new();
-        assert!(client
-            .request(
-                Request::builder()
-                    .uri("http://example.com:22")
-                    .body(std::io::empty())
-                    .unwrap(),
-            )
-            .is_err());
+        for uri in ["http://example.com:22", "file://example.com/not_existing"] {
+            assert_eq!(
+                client.request(request(uri)).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[cfg(any(
@@ -504,16 +533,11 @@ mod tests {
     ))]
     #[test]
     fn test_https_get_ok() -> Result<()> {
-        let client = Client::new();
-        let response = client.request(
-            Request::builder()
-                .uri("https://example.com")
-                .body(std::io::empty())
-                .unwrap(),
-        )?;
+        let client = Client::new().with_global_timeout(TIMEOUT);
+        let response = client.request(request("https://example.com"))?;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            response.headers().get(CONTENT_TYPE).unwrap(),
+            response.headers()["content-type"],
             "text/html; charset=utf-8"
         );
         Ok(())
@@ -528,66 +552,116 @@ mod tests {
     )))]
     #[test]
     fn test_https_get_err() {
-        let client = Client::new();
-        assert!(client
-            .request(
-                Request::builder()
-                    .uri("https://example.com")
-                    .body(std::io::empty())
-                    .unwrap()
-            )
-            .is_err());
+        let error = Client::new()
+            .request(request("https://example.com"))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    fn accept(listener: &TcpListener) -> Result<BufReader<TcpStream>> {
+        let (stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        Ok(BufReader::new(stream))
+    }
+
+    fn read_head(reader: &mut BufReader<TcpStream>) -> Result<String> {
+        let mut head = String::new();
+        loop {
+            let previous = head.len();
+            match reader.read_line(&mut head)? {
+                0 => return Err(ErrorKind::UnexpectedEof.into()),
+                2 if &head[previous..] == "\r\n" => return Ok(head),
+                _ => {}
+            }
+        }
+    }
+
+    fn request(uri: &str) -> Request<std::io::Empty> {
+        Request::builder().uri(uri).body(std::io::empty()).unwrap()
     }
 
     #[test]
-    fn test_http_get_not_found() -> Result<()> {
-        let client = Client::new();
-        let response = client.request(
-            Request::builder()
-                .uri("http://example.com/not_existing")
-                .body(std::io::empty())
-                .unwrap(),
-        )?;
-        assert!(matches!(
-            response.status(),
-            StatusCode::NOT_FOUND | StatusCode::INTERNAL_SERVER_ERROR
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_file_get_error() {
-        let client = Client::new();
-        assert!(client
-            .request(
-                Request::builder()
-                    .uri("file://example.com/not_existing")
-                    .body(std::io::empty())
-                    .unwrap(),
-            )
-            .is_err());
-    }
-
-    #[cfg(any(
-        feature = "rustls-aws-lc-webpki",
-        feature = "rustls-ring-webpki",
-        feature = "rustls-aws-lc-native",
-        feature = "rustls-ring-native",
-        feature = "native-tls"
-    ))]
-    #[test]
-    fn test_redirection() -> Result<()> {
+    fn http1_reuses_fixed_chunked_and_bodyless_responses() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let uri = format!("http://{address}/");
+        let server = thread::spawn(move || -> Result<()> {
+            let mut read = accept(&listener)?;
+            let head = read_head(&mut read)?;
+            assert!(head.starts_with("GET / HTTP/1.1\r\n"));
+            assert!(head.contains(&format!("host: {address}\r\n")));
+            assert!(head.contains("user-agent: OxHTTP/1.0\r\n"));
+            read.get_mut().write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /fixed\r\nContent-Length: 0\r\n\r\n",
+            )?;
+            for (method, response) in [
+                ("GET /fixed ", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none".as_slice()),
+                ("GET", b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\nX-Test: yes\r\n\r\n"),
+                ("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n"),
+                ("GET", b"HTTP/1.1 204 No Content\r\n\r\n"),
+                ("GET", b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nbye"),
+            ] {
+                assert!(read_head(&mut read)?.starts_with(method));
+                read.get_mut().write_all(response)?;
+            }
+            Ok(())
+        });
         let client = Client::new()
-            .with_redirection_limit(5)
+            .with_global_timeout(TIMEOUT)
+            .with_redirection_limit(1)
             .with_user_agent("OxHTTP/1.0")
             .unwrap();
-        let response = client.request(
-            Request::builder()
-                .uri("http://wikipedia.org")
-                .body(std::io::empty())
-                .unwrap(),
-        )?;
-        assert_eq!(response.status(), StatusCode::OK);
+        let first = client.request(request(&uri))?.into_body();
+        assert_eq!(first.to_string()?, "one");
+        let mut second = client.request(request(&uri))?.into_body();
+        let mut data = String::new();
+        second.read_to_string(&mut data)?;
+        assert_eq!(data, "two");
+        assert_eq!(second.trailers().unwrap()["x-test"], "yes");
+
+        let mut head = request(&uri);
+        *head.method_mut() = Method::HEAD;
+        let third = client.request(head)?;
+        assert_eq!(third.body().len(), Some(0));
+        assert_eq!(
+            client.request(request(&uri))?.status(),
+            StatusCode::NO_CONTENT
+        );
+        let last = client.request(request(&uri))?;
+        assert_eq!(last.status(), StatusCode::NOT_FOUND);
+        assert_eq!(last.into_body().to_string()?, "bye");
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn retries_lost_reused_http1_response_only_for_idempotent_request() -> Result<()> {
+        for (method, retry) in [(Method::GET, true), (Method::POST, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let uri = format!("http://{}/", listener.local_addr()?);
+            let server = thread::spawn(move || -> Result<()> {
+                let mut read = accept(&listener)?;
+                read_head(&mut read)?;
+                read.get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
+                read_head(&mut read)?;
+                drop(read);
+                if retry {
+                    let mut read = accept(&listener)?;
+                    read_head(&mut read)?;
+                    read.get_mut()
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
+                }
+                Ok(())
+            });
+            let client = Client::new().with_global_timeout(TIMEOUT);
+            drop(client.request(request(&uri))?);
+            let mut second = request(&uri);
+            *second.method_mut() = method;
+            assert_eq!(client.request(second).is_ok(), retry);
+            server.join().unwrap()?;
+        }
         Ok(())
     }
 }

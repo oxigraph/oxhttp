@@ -1,71 +1,161 @@
 use super::body::ReceivedResponseBody;
-use super::stream::ConnectionReader;
+use super::pool::Lease;
 use crate::io::decoder::{decode_headers, read_header_bytes, DEFAULT_SIZE};
-use crate::model::{Response, StatusCode};
+use crate::model::header::CONNECTION;
+use crate::model::{HeaderMap, Method, Response, StatusCode, Version};
 use crate::utils::invalid_data_error;
 use httparse::ParserConfig;
-use std::io::Result;
+use std::io::{Error, ErrorKind, Result};
 use std::mem::MaybeUninit;
 
 pub(super) fn decode_response(
-    mut reader: ConnectionReader,
+    mut lease: Lease,
+    method: &Method,
+    keep_alive: bool,
 ) -> Result<Response<ReceivedResponseBody>> {
-    // Let's read the headers
-    let buffer = read_header_bytes(&mut reader)?;
-    let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
-    let mut parsed_response = httparse::Response::new(&mut []);
-    if ParserConfig::default()
-        .parse_response_with_uninit_headers(&mut parsed_response, &buffer, &mut headers)
-        .map_err(invalid_data_error)?
-        .is_partial()
-    {
-        return Err(invalid_data_error(
-            "Partial HTTP headers containing two line jumps",
-        ));
-    }
-
-    let status = StatusCode::from_u16(
-        parsed_response
-            .code
-            .ok_or_else(|| invalid_data_error("No status code in the HTTP response"))?,
-    )
-    .map_err(invalid_data_error)?;
-
-    let mut response = Response::new(());
-    *response.status_mut() = status;
-    decode_headers(parsed_response.headers, response.headers_mut())?;
-    let (parts, ()) = response.into_parts();
-    let body = ReceivedResponseBody::new(&parts.headers, reader)?;
+    let parts = loop {
+        let buffer = read_header_bytes(lease.reader_mut().unwrap())?;
+        let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
+        let mut parsed = httparse::Response::new(&mut []);
+        if ParserConfig::default()
+            .parse_response_with_uninit_headers(&mut parsed, &buffer, &mut headers)
+            .map_err(invalid_data_error)?
+            .is_partial()
+        {
+            return Err(invalid_data_error("Incomplete HTTP response headers"));
+        }
+        let status = StatusCode::from_u16(
+            parsed
+                .code
+                .ok_or_else(|| invalid_data_error("Missing HTTP response status"))?,
+        )
+        .map_err(invalid_data_error)?;
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "HTTP protocol upgrades are unsupported (101 Switching Protocols)",
+            ));
+        }
+        let version = match parsed.version {
+            Some(0) => Version::HTTP_10,
+            Some(1) => Version::HTTP_11,
+            _ => return Err(invalid_data_error("Unsupported HTTP response version")),
+        };
+        let mut response = Response::new(());
+        *response.status_mut() = status;
+        *response.version_mut() = version;
+        decode_headers(parsed.headers, response.headers_mut())?;
+        if !status.is_informational() {
+            break response.into_parts().0;
+        }
+    };
+    let tunnel = *method == Method::CONNECT && parts.status.is_success();
+    let bodyless = tunnel
+        || *method == Method::HEAD
+        || matches!(
+            parts.status,
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        );
+    let reusable = keep_alive
+        && !tunnel
+        && !has_connection_token(&parts.headers, "close")
+        && (parts.version == Version::HTTP_11
+            || has_connection_token(&parts.headers, "keep-alive"));
+    let body = ReceivedResponseBody::new(&parts.headers, lease, bodyless, reusable)?;
     Ok(Response::from_parts(parts, body))
+}
+
+pub(super) fn has_connection_token(headers: &HeaderMap, token: &str) -> bool {
+    headers.get_all(CONNECTION).iter().any(|value| {
+        value.as_bytes().split(|byte| *byte == b',').any(|value| {
+            let start = value.iter().position(|byte| !matches!(byte, b' ' | b'\t'));
+            let end = value.iter().rposition(|byte| !matches!(byte, b' ' | b'\t'));
+            matches!((start, end), (Some(start), Some(end)) if value[start..=end].eq_ignore_ascii_case(token.as_bytes()))
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::pool::{Origin, Pool};
+    use crate::client::stream::ConnectionReader;
     use crate::model::header::{CONTENT_ENCODING, CONTENT_TYPE};
     use crate::model::HeaderName;
     #[cfg(feature = "server")]
     use crate::server::encoder::encode_response;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
-    fn connection_reader(bytes: &[u8]) -> ConnectionReader {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (reader, _) = listener.accept().unwrap();
-        writer.write_all(bytes).unwrap();
-        ConnectionReader::from_tcp(reader)
+    fn response_connection(
+        pool: &Pool,
+        bytes: &[u8],
+    ) -> Result<(Lease, TcpStream, Origin<'static>)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let reader = TcpStream::connect(address)?;
+        let (mut peer, _) = listener.accept()?;
+        peer.write_all(bytes)?;
+        let origin = Origin {
+            secure: false,
+            host: "localhost".into(),
+            port: address.port(),
+        };
+        let mut lease = pool.acquire(&origin, None)?;
+        lease.prepare(None, || Ok(ConnectionReader::from_tcp(reader)))?;
+        Ok((lease, peer, origin))
     }
 
     fn decode_response(bytes: &[u8]) -> Result<Response<ReceivedResponseBody>> {
-        super::decode_response(connection_reader(bytes))
+        let pool = Pool::default();
+        let (lease, peer, _) = response_connection(&pool, bytes)?;
+        drop(peer);
+        super::decode_response(lease, &Method::GET, false)
+    }
+
+    #[test]
+    fn dropping_a_body_reuses_only_buffered_responses() -> Result<()> {
+        for (wire, reuse) in [
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none".as_slice(),
+                true,
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\n\r\n",
+                true,
+            ),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n", false),
+        ] {
+            let pool = Pool::default();
+            let (mut lease, mut peer, origin) = response_connection(&pool, wire)?;
+            assert_eq!(lease.reader_mut().unwrap().fill_buf()?, wire);
+            drop(super::decode_response(lease, &Method::GET, true)?);
+            if reuse {
+                assert!(pool
+                    .acquire(&origin, None)?
+                    .prepare(None, || unreachable!())?);
+            } else {
+                peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+                assert_eq!(peer.read(&mut [0])?, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_switching_protocols() {
+        let error = decode_response(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
 
     #[test]
     fn decode_response_without_payload() -> Result<()> {
         let response = decode_response(b"HTTP/1.1 404 Not Found\r\n\r\n".as_slice())?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(response.body().len(), Some(0));
+        assert_eq!(response.body().len(), None);
         Ok(())
     }
 
@@ -99,6 +189,7 @@ mod tests {
                 .unwrap(),
             "foo"
         );
+        assert_eq!(body.read(&mut [0])?, 0);
         Ok(())
     }
 
@@ -148,66 +239,28 @@ mod tests {
     }
 
     #[test]
-    fn decode_response_with_invalid_chunk_header() -> Result<()> {
-        let response = decode_response(
-            b"HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\nh\r\nWiki\r\n0\r\n\r\n"
-                .as_slice(),
-        )?;
-        assert!(response.into_body().to_string().is_err());
+    fn rejects_malformed_chunked_bodies() -> Result<()> {
+        for wire in [
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\nh\r\nWiki\r\n0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\n4\r\nWiki\r\n0\r\ntest\n: foo\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\nf\r\nWiki",
+        ] {
+            assert!(decode_response(wire)?.into_body().to_vec().is_err(), "{wire:?}");
+        }
         Ok(())
     }
 
     #[test]
-    fn decode_response_with_invalid_trailer() -> Result<()> {
-        let response = decode_response(
-            b"HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\nf\r\nWiki\r\n0\r\ntest\n: foo\r\n\r\n"
-        .as_slice())?;
-        assert!(response.into_body().to_string().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn decode_response_with_not_ended_trailer() -> Result<()> {
-        let response = decode_response(
-            b"HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\nf\r\nWiki".as_slice(),
-        )?;
-        assert!(response.into_body().to_string().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn decode_response_empty_header_name() {
-        assert!(
-            decode_response(b"HTTP/1.1 200 OK\nHost: www.example.org:8001\n: foo".as_slice())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn decode_response_invalid_header_name_char() {
-        assert!(decode_response(
-            b"HTTP/1.1 200 OK\nHost: www.example.org:8001\nCont\xE9: foo".as_slice()
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn decode_response_invalid_header_value_char() {
-        assert!(decode_response(
-            b"HTTP/1.1 200 OK\nHost: www.example.org:8001\nCont\t: foo\rbar\r\nTest: test"
-                .as_slice()
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn decode_response_empty() {
-        assert!(decode_response(b"".as_slice()).is_err());
-    }
-
-    #[test]
-    fn decode_response_stop_in_header() {
-        assert!(decode_response(b"HTTP/1.1 404 Not Found\r\n".as_slice()).is_err());
+    fn rejects_malformed_response_headers() {
+        for wire in [
+            b"".as_slice(),
+            b"HTTP/1.1 404 Not Found\r\n",
+            b"HTTP/1.1 200 OK\r\n: foo\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nCont\xE9: foo\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nCont\t: foo\rbar\r\nTest: test\r\n\r\n",
+        ] {
+            assert!(decode_response(wire).is_err(), "{wire:?}");
+        }
     }
 
     #[test]
@@ -223,20 +276,9 @@ mod tests {
 
     #[test]
     fn decode_response_content_length_and_transfer_encoding() {
-        assert!(decode_response( b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding:chunked\r\ncontent-length: 222\r\n\r\n".as_slice()).is_err());
-    }
-
-    #[test]
-    fn decode_response_with_chunked_payload_read_after_end() -> Result<()> {
-        let response = decode_response(
-            b"HTTP/1.1 200 OK\r\ntransfer-encoding:chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n".as_slice()
-        )?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut body = response.into_body();
-        let mut payload = String::new();
-        body.read_to_string(&mut payload)?;
-        assert_eq!(payload, "Wikipedia in\r\n\r\nchunks.");
-        assert_eq!(body.read(&mut [0; 1])?, 0);
-        Ok(())
+        assert!(decode_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 222\r\n\r\n",
+        )
+        .is_err());
     }
 }
