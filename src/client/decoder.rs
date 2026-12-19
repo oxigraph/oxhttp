@@ -1,26 +1,25 @@
 use super::body::ReceivedResponseBody;
 use super::pool::Lease;
 use crate::io::decoder::{
-    decode_headers, read_header_bytes, validate_transfer_encoding, DEFAULT_SIZE,
+    decode_headers, read_header_bytes_into, validate_transfer_encoding, DEFAULT_SIZE,
 };
 use crate::model::header::CONNECTION;
 use crate::model::{HeaderMap, Method, Response, StatusCode, Version};
 use crate::utils::{invalid_data_error, unsupported_error};
 use httparse::ParserConfig;
-use std::io::{Error, ErrorKind, Result};
+use std::io::{BufRead, Result};
 use std::mem::MaybeUninit;
 
-pub(super) fn decode_response(
-    mut lease: Lease,
-    method: &Method,
-    keep_alive: bool,
-) -> Result<Response<ReceivedResponseBody>> {
-    let mut parts = loop {
-        let buffer = read_header_bytes(lease.reader_mut().unwrap())?;
+pub(super) fn read_response_head(
+    reader: &mut impl BufRead,
+    buffer: &mut Vec<u8>,
+) -> Result<http::response::Parts> {
+    loop {
+        read_header_bytes_into(&mut *reader, buffer)?;
         let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
         let mut parsed = httparse::Response::new(&mut []);
         if ParserConfig::default()
-            .parse_response_with_uninit_headers(&mut parsed, &buffer, &mut headers)
+            .parse_response_with_uninit_headers(&mut parsed, buffer, &mut headers)
             .map_err(invalid_data_error)?
             .is_partial()
         {
@@ -47,19 +46,25 @@ pub(super) fn decode_response(
                 "HTTP protocol upgrades are unsupported (101 Switching Protocols)",
             ));
         }
+        buffer.clear();
         if !status.is_informational() {
-            break response.into_parts().0;
+            return Ok(response.into_parts().0);
         }
-    };
-    let tunnel = *method == Method::CONNECT && parts.status.is_success();
-    let bodyless = tunnel
-        || *method == Method::HEAD
+    }
+}
+
+pub(super) fn decode_response(
+    mut parts: http::response::Parts,
+    lease: Lease,
+    method: &Method,
+    keep_alive: bool,
+) -> Result<Response<ReceivedResponseBody>> {
+    let bodyless = *method == Method::HEAD
         || matches!(
             parts.status,
             StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
         );
     let reusable = keep_alive
-        && !tunnel
         && !has_connection_token(&parts.headers, "close")
         && (parts.version == Version::HTTP_11
             || has_connection_token(&parts.headers, "keep-alive"));
@@ -88,7 +93,7 @@ mod tests {
     use crate::server::encoder::encode_response;
     #[cfg(feature = "flate2")]
     use flate2::{write::ZlibEncoder, Compression};
-    use std::io::{BufRead, Read, Write};
+    use std::io::{BufRead, ErrorKind, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
     fn response_connection(
@@ -110,11 +115,20 @@ mod tests {
         Ok((lease, peer, origin))
     }
 
+    fn decode_on_lease(
+        mut lease: Lease,
+        method: &Method,
+        keep_alive: bool,
+    ) -> Result<Response<ReceivedResponseBody>> {
+        let parts = read_response_head(lease.reader_mut().unwrap(), &mut Vec::new())?;
+        super::decode_response(parts, lease, method, keep_alive)
+    }
+
     fn decode_response(bytes: &[u8]) -> Result<Response<ReceivedResponseBody>> {
         let pool = Pool::default();
         let (lease, peer, _) = response_connection(&pool, bytes)?;
         drop(peer);
-        super::decode_response(lease, &Method::GET, false)
+        decode_on_lease(lease, &Method::GET, false)
     }
 
     #[test]
@@ -133,7 +147,7 @@ mod tests {
             let pool = Pool::default();
             let (mut lease, mut peer, origin) = response_connection(&pool, wire)?;
             assert_eq!(lease.reader_mut().unwrap().fill_buf()?, wire);
-            drop(super::decode_response(lease, &Method::GET, true)?);
+            drop(decode_on_lease(lease, &Method::GET, true)?);
             if reuse {
                 assert!(pool
                     .acquire(&origin, None)?
@@ -175,7 +189,7 @@ mod tests {
             let pool = Pool::default();
             let (lease, mut peer, _) = response_connection(&pool, wire)?;
             peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
-            let error = super::decode_response(lease, &method, true).unwrap_err();
+            let error = decode_on_lease(lease, &method, true).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData);
             assert_eq!(peer.read(&mut [0])?, 0);
         }

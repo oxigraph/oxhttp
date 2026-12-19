@@ -1,20 +1,15 @@
-use crate::io::encoder::{encode_body, encode_header, encode_headers, serialize_version};
-use crate::io::BUFFER_CAPACITY;
+use crate::io::encoder::{
+    encode_body_head, encode_header, encode_headers, serialize_version, BodyEncoding,
+};
 use crate::model::header::HOST;
 use crate::model::{BodySource, HeaderValue, Method, Request};
 use crate::utils::invalid_input_error;
-use std::io::{BufWriter, Result, Write};
+use std::io::{Result, Write};
 
-pub(super) fn send_request<W: Write>(
-    request: &mut Request<impl BodySource>,
-    stream: W,
-) -> Result<W> {
-    encode_request(request, BufWriter::with_capacity(BUFFER_CAPACITY, stream))?
-        .into_inner()
-        .map_err(|error| error.into_error())
-}
-
-fn encode_request<W: Write>(request: &mut Request<impl BodySource>, mut writer: W) -> Result<W> {
+pub(super) fn encode_request_head(
+    request: &Request<impl BodySource>,
+    writer: &mut impl Write,
+) -> Result<BodyEncoding> {
     let host = request
         .uri()
         .host()
@@ -29,41 +24,34 @@ fn encode_request<W: Write>(request: &mut Request<impl BodySource>, mut writer: 
 
     if let Some(query) = request.uri().query() {
         write!(
-            &mut writer,
+            writer,
             "{} {}?{query} {version_str}\r\n",
             request.method(),
             request.uri().path()
         )?;
     } else {
         write!(
-            &mut writer,
+            writer,
             "{} {} {version_str}\r\n",
             request.method(),
             request.uri().path(),
         )?;
     }
 
-    encode_header(&HOST, &host, &mut writer)?;
-    encode_headers(request.headers(), &mut writer)?;
-
-    // body with content-length if existing
-    let must_include_body = does_request_must_include_body(request.method());
-    encode_body(request.body_mut(), &mut writer, must_include_body)?;
-
-    Ok(writer)
-}
-
-fn does_request_must_include_body(method: &Method) -> bool {
-    matches!(
-        *method,
+    encode_header(&HOST, &host, writer)?;
+    encode_headers(request.headers(), writer)?;
+    let must_include_body = matches!(
+        *request.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::QUERY
-    )
+    );
+    encode_body_head(request.body(), writer, must_include_body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::Client;
+    use crate::io::encoder::encode_body_content;
     use crate::model::header::{
         ACCEPT, AUTHORIZATION, CONTENT_LANGUAGE, COOKIE, PROXY_AUTHORIZATION,
     };
@@ -73,6 +61,13 @@ mod tests {
     use std::str;
     use std::time::Duration;
 
+    fn encode_request(request: &mut Request<impl BodySource>) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let framing = encode_request_head(request, &mut bytes)?;
+        encode_body_content(request.body_mut(), &mut bytes, framing)?;
+        Ok(bytes)
+    }
+
     #[test]
     fn encode_get_request() -> Result<()> {
         let mut request = Request::builder()
@@ -80,7 +75,7 @@ mod tests {
             .header(ACCEPT, "application/json")
             .body(empty())
             .unwrap();
-        let buffer = encode_request(&mut request, Vec::new())?;
+        let buffer = encode_request(&mut request)?;
         assert_eq!(
             str::from_utf8(&buffer).unwrap(),
             "GET /foo/bar?query HTTP/1.1\r\nhost: example.com:81\r\naccept: application/json\r\n\r\n"
@@ -98,7 +93,7 @@ mod tests {
             .header(ACCEPT, "application/json")
             .body(body)
             .unwrap();
-        let buffer = encode_request(&mut request, Vec::new())?;
+        let buffer = encode_request(&mut request)?;
         assert_eq!(
             str::from_utf8(&buffer).unwrap(),
             "POST /foo/bar?query HTTP/1.1\r\nhost: example.com\r\naccept: application/json\r\ncontent-length: 12\r\n\r\ntestbodybody"
@@ -113,7 +108,7 @@ mod tests {
             .uri("http://example.com/foo/bar?query#fragment")
             .body(empty())
             .unwrap();
-        let buffer = encode_request(&mut request, Vec::new())?;
+        let buffer = encode_request(&mut request)?;
         assert_eq!(
             str::from_utf8(&buffer).unwrap(),
             "POST /foo/bar?query HTTP/1.1\r\nhost: example.com\r\ncontent-length: 0\r\n\r\n"
@@ -137,7 +132,7 @@ mod tests {
                 trailers,
             })
             .unwrap();
-        let buffer = encode_request(&mut request, Vec::new())?;
+        let buffer = encode_request(&mut request)?;
         assert_eq!(
             str::from_utf8(&buffer).unwrap(),
             "POST /foo/bar?query HTTP/1.1\r\nhost: example.com\r\ntransfer-encoding: chunked\r\n\r\nC\r\ntestbodybody\r\n0\r\ncontent-language: foo\r\n\r\n"
@@ -151,9 +146,10 @@ mod tests {
         listener.set_nonblocking(true)?;
         let uri = format!("http://{}/", listener.local_addr()?);
         let client = Client::new().with_global_timeout(Duration::from_secs(3));
-        for (method, version) in [
-            (Method::POST, Version::HTTP_10),
-            (Method::TRACE, Version::HTTP_11),
+        for (method, version, kind) in [
+            (Method::POST, Version::HTTP_10, ErrorKind::InvalidInput),
+            (Method::TRACE, Version::HTTP_11, ErrorKind::Unsupported),
+            (Method::CONNECT, Version::HTTP_11, ErrorKind::Unsupported),
         ] {
             let request = Request::builder()
                 .method(method)
@@ -165,10 +161,7 @@ mod tests {
                     trailers: HeaderMap::new(),
                 })
                 .unwrap();
-            assert_eq!(
-                client.request(request).unwrap_err().kind(),
-                ErrorKind::InvalidInput
-            );
+            assert_eq!(client.request(request).unwrap_err().kind(), kind);
             assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         }
         Ok(())

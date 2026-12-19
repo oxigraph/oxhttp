@@ -8,10 +8,20 @@ mod encoder;
 mod hsts;
 mod pool;
 mod redirect;
+#[cfg(all(
+    not(feature = "native-tls"),
+    any(
+        feature = "rustls-aws-lc-webpki",
+        feature = "rustls-ring-webpki",
+        feature = "rustls-aws-lc-native",
+        feature = "rustls-ring-native"
+    )
+))]
+mod rustls_reader;
 mod stream;
+mod upload;
 
 use self::decoder::{decode_response, has_connection_token};
-use self::encoder::send_request;
 use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
 use self::redirect::RedirectBody;
@@ -28,7 +38,7 @@ use crate::model::{
     BodyFraming, BodySource, HeaderValue, Method, ReceivedResponseBody, Request, Response,
     StatusCode, Uri,
 };
-use crate::utils::{invalid_data_error, invalid_input_error};
+use crate::utils::{invalid_data_error, invalid_input_error, unsupported_error};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use http::Version;
@@ -334,7 +344,7 @@ impl Client {
                 && !retried
                 && request.method().is_idempotent()
                 && matches!(request.body().framing(), BodyFraming::Fixed(0));
-            let result = Self::send_on_connection(request, lease, keep_alive);
+            let result = self.send_on_connection(request, lease, keep_alive);
             if retry
                 && result.as_ref().is_err_and(|error| {
                     matches!(
@@ -355,12 +365,13 @@ impl Client {
     }
 
     fn send_on_connection(
+        &self,
         request: &mut Request<impl BodySource>,
         mut lease: Lease,
         keep_alive: bool,
     ) -> Result<Response<ReceivedResponseBody>> {
-        send_request(request, lease.reader_mut().unwrap().writer())?;
-        decode_response(lease, request.method(), keep_alive)
+        let (head, finished) = send_request(request, lease.reader_mut().unwrap(), self.timeout)?;
+        decode_response(head, lease, request.method(), keep_alive && finished)
     }
 
     fn open_connection(&self, origin: &Origin<'_>) -> Result<ConnectionReader> {
@@ -388,9 +399,9 @@ impl Client {
                 .to_owned();
             let connection = ClientConnection::new(Arc::clone(rustls_config()), server_name)
                 .map_err(Error::other)?;
-            return Ok(ConnectionReader::from_tls(StreamOwned::new(
-                connection, stream,
-            )));
+            return Ok(ConnectionReader::from_tls(
+                rustls_reader::RustlsReader::new(StreamOwned::new(connection, stream)),
+            ));
         }
         #[cfg(not(any(
             feature = "native-tls",
@@ -691,6 +702,46 @@ mod tests {
     }
 
     #[test]
+    fn stops_upload_on_early_final_response() -> Result<()> {
+        struct Upload(std::io::Take<std::io::Repeat>);
+
+        impl Read for Upload {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.0.read(buf)
+            }
+        }
+
+        impl BodySource for Upload {
+            fn framing(&self) -> BodyFraming<'_> {
+                BodyFraming::Fixed(self.0.limit())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let uri = format!("http://{}/", listener.local_addr()?);
+        let peer = thread::spawn(move || -> Result<()> {
+            let mut reader = accept(&listener)?;
+            read_head(&mut reader)?;
+            reader.read_exact(&mut [0])?;
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 413 Content Too Large\r\n")?;
+            reader.get_mut().write_all(b"Content-Length: 4\r\n\r\n")?;
+            // The client must stop the upload before attempting to read this body.
+            std::io::copy(&mut reader, &mut std::io::sink())?;
+            reader.get_mut().write_all(b"stop")
+        });
+        let mut upload = Upload(std::io::repeat(b'x').take(128 * 1024 * 1024));
+        let response = Client::new()
+            .with_global_timeout(TIMEOUT)
+            .request(Request::post(uri).body(&mut upload).unwrap())?;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.into_body().to_string()?, "stop");
+        assert!(upload.0.limit() > 0);
+        peer.join().unwrap()
+    }
+
+    #[test]
     fn redirects_follow_fetch_method_and_body_rules() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let uri = format!("http://{}/", listener.local_addr()?);
@@ -786,6 +837,9 @@ mod tests {
             assert!(!head.contains("\r\nexpect:"));
             assert!(!head.contains("\r\nproxy-authorization:"));
             assert!(!head.contains("\r\ntransfer-encoding:"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n")?;
             let mut body = [0; 4];
             reader.read_exact(&mut body)?;
             assert_eq!(body, *b"test");

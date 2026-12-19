@@ -1,5 +1,6 @@
 use crate::model::{BodyFraming, BodySource};
-use std::io::{Cursor, Error, ErrorKind, Read, Result};
+use crate::utils::unsupported_error;
+use std::io::{Cursor, Read, Result};
 use std::mem::replace;
 
 const REPLAY_LIMIT: usize = 64 * 1024;
@@ -12,29 +13,44 @@ pub(super) struct RedirectBody<B> {
 
 enum Replay {
     Unavailable,
-    Recording(Vec<u8>),
+    Recording {
+        bytes: Vec<u8>,
+        remaining: Option<u64>,
+    },
     Replaying(Cursor<Vec<u8>>),
 }
 
 impl<B: BodySource> RedirectBody<B> {
     pub(super) fn new(source: B, record: bool) -> Self {
-        let replay = if record
-            && !matches!(source.framing(), BodyFraming::Fixed(length) if length > REPLAY_LIMIT as u64)
-        {
-            Replay::Recording(Vec::new())
-        } else {
-            Replay::Unavailable
+        let replay = match record.then(|| source.framing()) {
+            Some(BodyFraming::Fixed(length)) if length <= REPLAY_LIMIT as u64 => {
+                Replay::Recording {
+                    bytes: Vec::new(),
+                    remaining: Some(length),
+                }
+            }
+            Some(BodyFraming::Chunked { .. }) => Replay::Recording {
+                bytes: Vec::new(),
+                remaining: None,
+            },
+            _ => Replay::Unavailable,
         };
         Self { source, replay }
     }
 
     pub(super) fn rewind(&mut self) -> Result<()> {
         let bytes = match replace(&mut self.replay, Replay::Unavailable) {
-            Replay::Recording(bytes) => bytes,
+            Replay::Recording { bytes, remaining } => {
+                if remaining != Some(0) {
+                    return Err(unsupported_error(
+                        "Cannot follow a redirect with an incomplete request body",
+                    ));
+                }
+                bytes
+            }
             Replay::Replaying(bytes) => bytes.into_inner(),
             Replay::Unavailable => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
+                return Err(unsupported_error(
                     "Cannot follow a redirect with a request body larger than 64 KiB",
                 ))
             }
@@ -51,9 +67,14 @@ impl<B: BodySource> Read for RedirectBody<B> {
             return bytes.read(buf);
         }
         let read = self.source.read(buf)?;
-        if let Replay::Recording(bytes) = &mut self.replay {
+        if let Replay::Recording { bytes, remaining } = &mut self.replay {
             if read <= REPLAY_LIMIT - bytes.len() {
                 bytes.extend_from_slice(&buf[..read]);
+                if let Some(remaining) = remaining {
+                    *remaining = remaining.saturating_sub(read as u64);
+                } else if read == 0 && !buf.is_empty() {
+                    *remaining = Some(0);
+                }
             } else {
                 self.replay = Replay::Unavailable;
             }
@@ -76,7 +97,7 @@ impl<B: BodySource> BodySource for RedirectBody<B> {
 mod tests {
     use super::*;
     use crate::model::{HeaderMap, HeaderValue};
-    use std::io::{copy, sink};
+    use std::io::{copy, sink, ErrorKind};
 
     struct Stream<'a> {
         bytes: &'a [u8],
@@ -136,6 +157,14 @@ mod tests {
         );
         assert_eq!(copy(&mut chunked, &mut sink())?, payload.len() as u64);
         assert_eq!(chunked.rewind().unwrap_err().kind(), ErrorKind::Unsupported);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_replay_an_interrupted_upload() -> Result<()> {
+        let mut body = RedirectBody::new(b"body".as_slice(), true);
+        body.read_exact(&mut [0])?;
+        assert_eq!(body.rewind().unwrap_err().kind(), ErrorKind::Unsupported);
         Ok(())
     }
 }

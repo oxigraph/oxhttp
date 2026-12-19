@@ -8,11 +8,14 @@ use std::io::{BufRead, Error, ErrorKind, Read, Result, Take};
 pub(crate) const DEFAULT_SIZE: usize = 1024;
 const MAX_HEADER_SIZE: u64 = 8 * 1024;
 
-pub(crate) fn read_header_bytes(reader: impl BufRead) -> Result<Vec<u8>> {
-    let mut reader = reader.take(2 * MAX_HEADER_SIZE); // Makes sure we do not buffer too much
-    let mut buffer = Vec::with_capacity(DEFAULT_SIZE);
+pub(crate) fn read_header_bytes_into(reader: impl BufRead, buffer: &mut Vec<u8>) -> Result<()> {
+    let mut reader = reader.take(2 * MAX_HEADER_SIZE - buffer.len() as u64);
     loop {
-        if reader.read_until(b'\n', &mut buffer)? == 0 {
+        let read = reader.read_until(b'\n', buffer);
+        if buffer.len() > (MAX_HEADER_SIZE as usize) {
+            return Err(invalid_data_error("The headers size must fit in 8kb"));
+        }
+        if read? == 0 {
             return Err(Error::new(
                 ErrorKind::ConnectionAborted,
                 if buffer.is_empty() {
@@ -22,9 +25,6 @@ pub(crate) fn read_header_bytes(reader: impl BufRead) -> Result<Vec<u8>> {
                 },
             ));
         }
-        if buffer.len() > (MAX_HEADER_SIZE as usize) {
-            return Err(invalid_data_error("The headers size must fit in 8kb"));
-        }
         // We normalize line ends to plain \n
         if buffer.ends_with(b"\r\n") {
             buffer.pop();
@@ -32,10 +32,9 @@ pub(crate) fn read_header_bytes(reader: impl BufRead) -> Result<Vec<u8>> {
             buffer.push(b'\n')
         }
         if buffer.ends_with(b"\n\n") {
-            break; // end of buffer
+            return Ok(());
         }
     }
-    Ok(buffer)
 }
 
 pub(crate) enum TransferFraming {
@@ -80,7 +79,7 @@ fn content_length(headers: &mut HeaderMap) -> Result<Option<u64>> {
     for field in fields {
         let value = field.to_str().map_err(invalid_data_error)?;
         for member in value.split(',') {
-            let member = member.trim_matches([' ', '\t']);
+            let member = member.trim_matches(&[' ', '\t'][..]);
             if member.is_empty() {
                 continue;
             }
