@@ -15,8 +15,10 @@ use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
 use self::stream::ConnectionReader;
 use crate::model::header::{
-    InvalidHeaderValue, ACCEPT_ENCODING, AUTHORIZATION, COOKIE, LOCATION, PROXY_AUTHORIZATION,
-    RANGE, USER_AGENT,
+    InvalidHeaderValue, ACCEPT_CHARSET, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_REQUEST_HEADERS, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, DATE,
+    EXPECT, HOST, LOCATION, ORIGIN, PROXY_AUTHORIZATION, RANGE, TE, TRAILER, TRANSFER_ENCODING,
+    UPGRADE, USER_AGENT, VIA,
 };
 use crate::model::uri::Scheme;
 use crate::model::{
@@ -24,7 +26,8 @@ use crate::model::{
     StatusCode, Uri,
 };
 use crate::utils::{invalid_data_error, invalid_input_error};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use http::Version;
 #[cfg(feature = "native-tls")]
 use native_tls::TlsConnector;
@@ -113,6 +116,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 ///   the [AWS Libcrypto for Rust](https://github.com/aws/aws-lc-rs) and the host certificates.
 ///
 /// If the `flate2` feature is enabled, the client will automatically decode `gzip` and `deflate` content-encodings.
+/// Range requests use `Accept-Encoding: identity`, overriding any caller-supplied value.
 ///
 /// The client does not follow redirections by default. Use [`Client::with_redirection_limit`] to set a limit to the number of consecutive redirections the server should follow.
 ///
@@ -255,15 +259,48 @@ impl Client {
                 "Unsupported HTTP version {version:?}"
             )));
         }
-        let keep_alive =
-            version == Version::HTTP_11 && !has_connection_token(request.headers(), "close");
+        if version == Version::HTTP_10
+            && matches!(request.body().framing(), BodyFraming::Chunked { .. })
+        {
+            return Err(invalid_input_error(
+                "HTTP/1.0 requests require a known body length",
+            ));
+        }
+        let close = has_connection_token(request.headers(), "close");
+        let keep_alive = version == Version::HTTP_11 && !close;
         let headers = request.headers_mut();
+        // Strip unsupported request fields and fields managed by the client.
+        for name in [
+            ACCEPT_CHARSET,
+            ACCESS_CONTROL_ALLOW_METHODS,
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            CONTENT_LENGTH,
+            DATE,
+            EXPECT,
+            HOST,
+            ORIGIN,
+            TE,
+            TRAILER,
+            TRANSFER_ENCODING,
+            UPGRADE,
+            VIA,
+        ] {
+            headers.remove(name);
+        }
+        headers.remove("keep-alive");
+        if close {
+            headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        } else {
+            headers.remove(CONNECTION);
+        }
         if let Some(user_agent) = &self.user_agent {
             headers
                 .entry(USER_AGENT)
                 .or_insert_with(|| user_agent.clone());
         }
-        if cfg!(feature = "flate2") && !headers.contains_key(RANGE) {
+        if headers.contains_key(RANGE) {
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        } else if cfg!(feature = "flate2") {
             headers
                 .entry(ACCEPT_ENCODING)
                 .or_insert_with(|| HeaderValue::from_static("gzip,deflate"));
@@ -380,12 +417,12 @@ impl Client {
 
 // Bad ports https://fetch.spec.whatwg.org/#bad-port
 // Should be sorted
-const BAD_PORTS: [u16; 80] = [
-    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102,
-    103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465,
-    512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993,
-    995, 1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
-    6697, 10080,
+const BAD_PORTS: [u16; 83] = [
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+    102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427,
+    465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990,
+    993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
+    6668, 6669, 6679, 6697, 10080,
 ];
 
 impl<'a> Origin<'a> {
@@ -565,6 +602,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blocks_fetch_ports() {
+        assert!(BAD_PORTS.windows(2).all(|pair| pair[0] < pair[1]));
+        for port in [0, 4190, 6679] {
+            let uri = format!("http://localhost:{port}/").parse().unwrap();
+            assert!(Origin::from_uri(&uri).is_err_and(|error| {
+                error.kind() == ErrorKind::InvalidInput
+                    && error.to_string() == format!("The port {port} is not allowed for HTTP(S)")
+            }));
+        }
+    }
+
     #[cfg(any(
         feature = "rustls-aws-lc-webpki",
         feature = "rustls-ring-webpki",
@@ -621,6 +670,90 @@ mod tests {
 
     fn request(uri: &str) -> Request<std::io::Empty> {
         Request::builder().uri(uri).body(std::io::empty()).unwrap()
+    }
+
+    #[test]
+    fn client_prepares_managed_request_headers() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(move || -> Result<()> {
+            let mut reader = accept(&listener)?;
+            let head = read_head(&mut reader)?;
+            assert!(head.contains(&format!("\r\nhost: {address}\r\n")));
+            assert!(head.contains("\r\nconnection: close\r\n"));
+            assert!(head.contains("\r\ncontent-length: 4\r\n"));
+            assert!(!head.contains("placeholder"));
+            assert!(!head.contains("\r\nexpect:"));
+            assert!(!head.contains("\r\ntransfer-encoding:"));
+            let mut body = [0; 4];
+            reader.read_exact(&mut body)?;
+            assert_eq!(body, *b"test");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        });
+        let request = Request::post(format!("http://{address}/"))
+            .header(HOST, "placeholder")
+            .header(CONNECTION, "keep-alive, close")
+            .header(CONTENT_LENGTH, "0")
+            .header(TRANSFER_ENCODING, "chunked")
+            .header(EXPECT, "100-continue")
+            .body(b"test".as_slice())
+            .unwrap();
+        let client = Client::new().with_global_timeout(TIMEOUT);
+        assert_eq!(client.request(request)?.status(), StatusCode::NO_CONTENT);
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn sends_accept_encoding_and_requests_identity_for_ranges() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let uri = format!("http://{}/", listener.local_addr()?);
+        let default: &[&str] = if cfg!(feature = "flate2") {
+            &["gzip,deflate"]
+        } else {
+            &[]
+        };
+        let cases: [(bool, &[&str], &[&str]); 5] = [
+            (false, &[], default),
+            (false, &["br", "gzip;q=0"], &["br", "gzip;q=0"]),
+            (false, &[""], &[""]),
+            (true, &[], &["identity"]),
+            (true, &["gzip", "identity;q=0"], &["identity"]),
+        ];
+        let server = thread::spawn(move || -> Result<()> {
+            let mut reader = accept(&listener)?;
+            for (range, _, expected) in cases {
+                let head = read_head(&mut reader)?;
+                let encodings: Vec<_> = head
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("accept-encoding: "))
+                    .collect();
+                assert_eq!(encodings, expected);
+                assert_eq!(head.contains("\r\nrange: bytes=0-3\r\n"), range);
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")?;
+            }
+            Ok(())
+        });
+
+        let client = Client::new().with_global_timeout(TIMEOUT);
+        for (range, supplied, _) in cases {
+            let mut request = request(&uri);
+            if range {
+                request
+                    .headers_mut()
+                    .insert(RANGE, HeaderValue::from_static("bytes=0-3"));
+            }
+            for value in supplied {
+                request
+                    .headers_mut()
+                    .append(ACCEPT_ENCODING, HeaderValue::from_static(value));
+            }
+            assert_eq!(client.request(request)?.status(), StatusCode::NO_CONTENT);
+        }
+        server.join().unwrap()
     }
 
     #[test]

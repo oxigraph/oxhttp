@@ -1,7 +1,7 @@
-use super::decoder::has_connection_token;
-use crate::io::encoder::{encode_body, encode_headers, serialize_version};
+use crate::io::encoder::{encode_body, encode_header, encode_headers, serialize_version};
 use crate::io::BUFFER_CAPACITY;
-use crate::model::{BodySource, Method, Request};
+use crate::model::header::HOST;
+use crate::model::{BodySource, HeaderValue, Method, Request};
 use crate::utils::invalid_input_error;
 use std::io::{BufWriter, Result, Write};
 
@@ -19,6 +19,12 @@ fn encode_request<W: Write>(request: &mut Request<impl BodySource>, mut writer: 
         .uri()
         .host()
         .ok_or_else(|| invalid_input_error("No host provided"))?;
+    let host = if let Some(port) = request.uri().port() {
+        HeaderValue::try_from(format!("{host}:{port}"))
+    } else {
+        HeaderValue::from_str(host)
+    }
+    .map_err(invalid_input_error)?;
     let version_str = serialize_version(request.version())?;
 
     if let Some(query) = request.uri().query() {
@@ -37,16 +43,7 @@ fn encode_request<W: Write>(request: &mut Request<impl BodySource>, mut writer: 
         )?;
     }
 
-    // host
-    if let Some(port) = request.uri().port() {
-        write!(writer, "host: {host}:{port}\r\n")?;
-    } else {
-        write!(writer, "host: {host}\r\n")?;
-    }
-
-    if has_connection_token(request.headers(), "close") {
-        writer.write_all(b"connection: close\r\n")?;
-    }
+    encode_header(&HOST, &host, &mut writer)?;
     encode_headers(request.headers(), &mut writer)?;
 
     // body with content-length if existing
@@ -66,9 +63,11 @@ fn does_request_must_include_body(method: &Method) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Client;
     use crate::model::header::{ACCEPT, CONTENT_LANGUAGE};
-    use crate::model::{BodyFraming, HeaderMap, HeaderValue};
-    use std::io::{empty, Cursor, Read};
+    use crate::model::{BodyFraming, HeaderMap, HeaderValue, Version};
+    use std::io::{empty, Cursor, ErrorKind, Read};
+    use std::net::{Ipv4Addr, TcpListener};
     use std::str;
 
     #[test]
@@ -137,6 +136,23 @@ mod tests {
             str::from_utf8(&buffer).unwrap(),
             "POST /foo/bar?query HTTP/1.1\r\nhost: example.com\r\ntransfer-encoding: chunked\r\n\r\nC\r\ntestbodybody\r\n0\r\ncontent-language: foo\r\n\r\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn client_rejects_chunked_http_10_before_connecting() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let request = Request::post(format!("http://{}/", listener.local_addr()?))
+            .version(Version::HTTP_10)
+            .body(SimpleTrailers {
+                read: b"content",
+                trailers: HeaderMap::new(),
+            })
+            .unwrap();
+        let error = Client::new().request(request).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         Ok(())
     }
 

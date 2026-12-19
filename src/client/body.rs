@@ -1,11 +1,7 @@
 use super::pool::Lease;
-use crate::io::decoder::{
-    read_fixed_body, transfer_framing, unique_header, ChunkedDecoder, TransferFraming,
-};
-use crate::model::header::CONTENT_ENCODING;
-use crate::model::{BodyFraming, BodySource, HeaderMap, HeaderValue};
-#[cfg(feature = "flate2")]
-use flate2::read::{DeflateDecoder, GzDecoder};
+use crate::io::content_encoding::DecodedBody;
+use crate::io::decoder::{read_fixed_body, transfer_framing, ChunkedDecoder, TransferFraming};
+use crate::model::{BodyFraming, BodySource, HeaderMap};
 use std::fmt;
 use std::io::{BufRead, Read, Result};
 
@@ -13,20 +9,12 @@ use std::io::{BufRead, Read, Result};
 ///
 /// It implements the [`Read`] API and is [`Send`], [`Sync`] and `'static`.
 pub struct ReceivedResponseBody {
-    kind: BodyKind,
-}
-
-enum BodyKind {
-    Plain(BodyReader),
-    #[cfg(feature = "flate2")]
-    Deflate(DeflateDecoder<Box<BodyReader>>),
-    #[cfg(feature = "flate2")]
-    Gzip(GzDecoder<Box<BodyReader>>),
+    body: DecodedBody<BodyReader>,
 }
 
 impl ReceivedResponseBody {
     pub(super) fn new(
-        headers: &HeaderMap,
+        headers: &mut HeaderMap,
         lease: Lease,
         bodyless: bool,
         reusable: bool,
@@ -54,40 +42,19 @@ impl ReceivedResponseBody {
         if reader.len() == Some(0) {
             reader.lease.finish(reusable);
         }
-        if bodyless {
-            return Ok(Self {
-                kind: BodyKind::Plain(reader),
-            });
-        }
-        let content_encoding = unique_header(headers, &CONTENT_ENCODING)?;
-        let kind = match content_encoding.map(HeaderValue::as_bytes) {
-            #[cfg(feature = "flate2")]
-            Some(b"gzip") => BodyKind::Gzip(GzDecoder::new(Box::new(reader))),
-            #[cfg(feature = "flate2")]
-            Some(b"deflate") => BodyKind::Deflate(DeflateDecoder::new(Box::new(reader))),
-            _ => BodyKind::Plain(reader),
-        };
-        Ok(Self { kind })
-    }
-
-    fn reader(&self) -> &BodyReader {
-        match &self.kind {
-            BodyKind::Plain(reader) => reader,
-            #[cfg(feature = "flate2")]
-            BodyKind::Deflate(decoder) => decoder.get_ref(),
-            #[cfg(feature = "flate2")]
-            BodyKind::Gzip(decoder) => decoder.get_ref(),
-        }
+        Ok(Self {
+            body: DecodedBody::new(reader, (!bodyless).then_some(&*headers))?,
+        })
     }
 
     /// The number of bytes in the body (if known).
     #[allow(clippy::len_without_is_empty)]
     #[inline]
     pub fn len(&self) -> Option<u64> {
-        match &self.kind {
-            BodyKind::Plain(reader) => reader.len(),
-            #[cfg(feature = "flate2")]
-            _ => None,
+        if self.body.is_encoded() {
+            None
+        } else {
+            self.body.reader().len()
         }
     }
 
@@ -95,7 +62,7 @@ impl ReceivedResponseBody {
     /// You should fully consume the body before attempting to fetch them.
     #[inline]
     pub fn trailers(&self) -> Option<&HeaderMap> {
-        self.reader().trailers()
+        self.body.reader().trailers()
     }
 
     /// Reads the full body into a vector.
@@ -122,28 +89,19 @@ impl ReceivedResponseBody {
 impl Read for ReceivedResponseBody {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        match &mut self.kind {
-            BodyKind::Plain(reader) => reader.read(buf),
-            #[cfg(feature = "flate2")]
-            BodyKind::Deflate(decoder) => decoder.read(buf),
-            #[cfg(feature = "flate2")]
-            BodyKind::Gzip(decoder) => decoder.read(buf),
-        }
+        self.body.read(buf)
     }
 }
 
 impl BodySource for ReceivedResponseBody {
     #[inline]
     fn framing(&self) -> BodyFraming<'_> {
-        match &self.kind {
-            BodyKind::Plain(reader) => reader.framing(),
-            #[cfg(feature = "flate2")]
-            _ => BodyFraming::Chunked {
+        if self.body.is_encoded() {
+            BodyFraming::Chunked {
                 trailers: self.trailers(),
-            },
+            }
+        } else {
+            self.body.reader().framing()
         }
     }
 }
@@ -152,17 +110,8 @@ impl fmt::Debug for ReceivedResponseBody {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("ReceivedResponseBody");
-        self.reader().debug_fields(&mut debug);
-        #[cfg(feature = "flate2")]
-        match &self.kind {
-            BodyKind::Plain(_) => {}
-            BodyKind::Deflate(_) => {
-                debug.field("content-encoding", &"deflate");
-            }
-            BodyKind::Gzip(_) => {
-                debug.field("content-encoding", &"gzip");
-            }
-        }
+        self.body.reader().debug_fields(&mut debug);
+        self.body.debug_fields(&mut debug);
         debug.finish()
     }
 }

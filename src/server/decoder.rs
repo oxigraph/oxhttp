@@ -1,5 +1,7 @@
 use super::body::ReceivedRequestBody;
-use crate::io::decoder::{decode_headers, read_header_bytes, unique_header, DEFAULT_SIZE};
+use crate::io::decoder::{
+    decode_headers, read_header_bytes, unique_header, validate_transfer_encoding, DEFAULT_SIZE,
+};
 use crate::model::header::HOST;
 use crate::model::uri::{Authority, Scheme};
 use crate::model::{Method, Request, Uri, Version};
@@ -39,6 +41,7 @@ pub(super) fn decode_request_headers(reader: &mut impl BufRead) -> Result<Reques
             }
         };
     }
+    validate_transfer_encoding(request.version(), request.headers())?;
 
     *request.method_mut() = Method::from_str(
         parsed_request
@@ -74,8 +77,8 @@ pub(super) fn decode_request_body(
     reader: BufReader<TcpStream>,
     writer: Arc<TcpStream>,
 ) -> Result<Request<ReceivedRequestBody>> {
-    let (parts, ()) = request.into_parts();
-    let body = ReceivedRequestBody::new(&parts.headers, reader, writer)?;
+    let (mut parts, ()) = request.into_parts();
+    let body = ReceivedRequestBody::new(&mut parts.headers, reader, writer)?;
     Ok(Request::from_parts(parts, body))
 }
 
@@ -276,6 +279,19 @@ mod tests {
         let request = decode_request_body(decode_request_headers(&mut read)?, read)?;
         assert_eq!(request.version(), Version::HTTP_10);
         assert_eq!(request.uri().to_string(), "http://example.com/foo");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_request_with_equal_content_lengths() -> Result<()> {
+        let mut wire = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody".as_slice();
+        let request = decode_request_headers(&mut wire)?;
+        let request = decode_request_body(request, wire)?;
+        assert_eq!(
+            request.headers().get_all("content-length").iter().count(),
+            1
+        );
+        assert_eq!(request.into_body().to_string()?, "body");
         Ok(())
     }
 
