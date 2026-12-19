@@ -1,6 +1,6 @@
 use super::body::ReceivedRequestBody;
 use crate::io::decoder::{
-    decode_headers, read_header_bytes, unique_header, validate_transfer_encoding, DEFAULT_SIZE,
+    decode_headers, read_header_bytes_into, unique_header, validate_transfer_encoding, DEFAULT_SIZE,
 };
 use crate::model::header::HOST;
 use crate::model::uri::{Authority, Scheme};
@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 pub(super) fn decode_request_headers(reader: &mut impl BufRead) -> Result<Request<()>> {
     // Let's read the headers
-    let buffer = read_header_bytes(reader)?;
+    let mut buffer = Vec::with_capacity(DEFAULT_SIZE);
+    read_header_bytes_into(reader, &mut buffer)?;
     let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
     let mut parsed_request = httparse::Request::new(&mut []);
     if ParserConfig::default()

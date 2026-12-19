@@ -1,4 +1,6 @@
-use crate::io::encoder::{encode_body, encode_header, encode_headers, serialize_version};
+use crate::io::encoder::{
+    encode_body_content, encode_body_head, encode_header, encode_headers, serialize_version,
+};
 use crate::model::header::{CONNECTION, CONTENT_LENGTH, TRAILER, TRANSFER_ENCODING};
 use crate::model::{BodyFraming, BodySource, HeaderValue, Response, StatusCode, Version};
 use std::io::{copy, Result, Write};
@@ -27,11 +29,12 @@ pub(crate) fn encode_response<W: Write>(
         writer.write_all(b"\r\n")?;
         copy(response.body_mut(), &mut writer)?;
     } else {
-        encode_body(
+        let framing = encode_body_head(
             response.body_mut(),
             &mut writer,
             does_response_must_include_body(status),
         )?;
+        encode_body_content(response.body_mut(), &mut writer, framing)?;
     }
     Ok(writer)
 }

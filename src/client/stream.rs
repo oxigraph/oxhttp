@@ -15,7 +15,7 @@ type TlsStream = native_tls::TlsStream<TcpStream>;
         feature = "rustls-ring-native"
     )
 ))]
-type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+use super::rustls_reader::RustlsReader as TlsStream;
 
 pub(super) enum ConnectionReader {
     // TcpStream lets BufReader read directly into uninitialized buffer space.
@@ -70,6 +70,28 @@ impl ConnectionReader {
 
     pub(super) fn buffer(&self) -> &[u8] {
         delegate_reader!(self, buffer)
+    }
+
+    pub(super) fn set_read_without_flushing(&mut self, _enabled: bool) {
+        #[cfg(all(
+            not(feature = "native-tls"),
+            any(
+                feature = "rustls-aws-lc-webpki",
+                feature = "rustls-ring-webpki",
+                feature = "rustls-aws-lc-native",
+                feature = "rustls-ring-native"
+            )
+        ))]
+        if let Self::Tls(reader) = self {
+            reader.get_mut().read_without_flushing = _enabled;
+        }
+    }
+
+    pub(super) fn stop_upload(&self) {
+        #[allow(irrefutable_let_patterns)] // TLS is feature-gated.
+        if let Self::Tcp(reader) = self {
+            let _ = reader.get_ref().shutdown(std::net::Shutdown::Write);
+        }
     }
 
     pub(super) fn is_idle_tcp_usable(&self) -> bool {

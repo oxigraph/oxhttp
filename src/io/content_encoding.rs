@@ -123,7 +123,7 @@ impl ContentCoding {
                 return Ok(Vec::new());
             };
             for coding in value.split(',') {
-                let coding = coding.trim_matches([' ', '\t']);
+                let coding = coding.trim_matches(&[' ', '\t'][..]);
                 if coding.is_empty() {
                     continue;
                 }
@@ -158,6 +158,7 @@ impl<R: Read> BodyKind<R> {
             Self::Gzip(decoder) => decoder.get_ref().get_ref().reader(),
         }
     }
+
     #[cfg(feature = "server")]
     #[inline]
     fn into_reader(self) -> R {

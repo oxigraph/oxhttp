@@ -23,16 +23,43 @@ pub(crate) fn encode_header(
     writer.write_all(b"\r\n")
 }
 
-pub(crate) fn encode_body(
-    body: &mut impl BodySource,
+#[derive(Clone, Copy)]
+pub(crate) enum BodyEncoding {
+    Fixed(u64),
+    Chunked,
+}
+
+pub(crate) fn encode_body_head(
+    body: &impl BodySource,
     writer: &mut impl Write,
     must_include_body: bool,
-) -> Result<()> {
-    if let BodyFraming::Fixed(length) = body.framing() {
-        if must_include_body || length > 0 {
-            encode_header(&CONTENT_LENGTH, &HeaderValue::from(length), writer)?;
+) -> Result<BodyEncoding> {
+    let framing = match body.framing() {
+        BodyFraming::Fixed(length) => {
+            if must_include_body || length > 0 {
+                encode_header(&CONTENT_LENGTH, &HeaderValue::from(length), writer)?;
+            }
+            BodyEncoding::Fixed(length)
         }
-        writer.write_all(b"\r\n")?;
+        BodyFraming::Chunked { .. } => {
+            encode_header(
+                &TRANSFER_ENCODING,
+                &HeaderValue::from_static("chunked"),
+                writer,
+            )?;
+            BodyEncoding::Chunked
+        }
+    };
+    writer.write_all(b"\r\n")?;
+    Ok(framing)
+}
+
+pub(crate) fn encode_body_content(
+    body: &mut impl BodySource,
+    writer: &mut impl Write,
+    framing: BodyEncoding,
+) -> Result<()> {
+    if let BodyEncoding::Fixed(length) = framing {
         if length > 0 {
             let copied = copy(&mut body.take(length), writer)?;
             if copied != length {
@@ -45,12 +72,6 @@ pub(crate) fn encode_body(
         return Ok(());
     }
 
-    encode_header(
-        &TRANSFER_ENCODING,
-        &HeaderValue::from_static("chunked"),
-        writer,
-    )?;
-    writer.write_all(b"\r\n")?;
     let mut buffer = [0; 4096];
     loop {
         let mut read = 0;
