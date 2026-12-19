@@ -14,16 +14,21 @@ use self::encoder::send_request;
 use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
 use self::stream::ConnectionReader;
-use crate::model::header::{InvalidHeaderValue, ACCEPT_ENCODING, LOCATION, RANGE, USER_AGENT};
+use crate::model::header::{
+    InvalidHeaderValue, ACCEPT_ENCODING, AUTHORIZATION, COOKIE, LOCATION, PROXY_AUTHORIZATION,
+    RANGE, USER_AGENT,
+};
 use crate::model::uri::Scheme;
 use crate::model::{
     BodyFraming, BodySource, HeaderValue, Method, ReceivedResponseBody, Request, Response,
     StatusCode, Uri,
 };
 use crate::utils::{invalid_data_error, invalid_input_error};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http::Version;
 #[cfg(feature = "native-tls")]
 use native_tls::TlsConnector;
+use percent_encoding::percent_decode_str;
 #[cfg(all(
     any(feature = "rustls-aws-lc-webpki", feature = "rustls-ring-webpki"),
     not(feature = "native-tls"),
@@ -58,6 +63,7 @@ use rustls_pki_types::ServerName;
 use rustls_platform_verifier::ConfigVerifierExt;
 use std::borrow::Cow;
 use std::io::{Error, ErrorKind, Result};
+use std::mem::take;
 use std::net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(all(
     any(
@@ -168,7 +174,7 @@ impl Client {
     }
 
     /// Sets the number of time a redirection should be followed.
-    /// By default the redirections are not followed (limit = 0).
+    /// By default, the redirections are not followed (limit = 0).
     #[inline]
     pub fn with_redirection_limit(mut self, limit: usize) -> Self {
         self.redirection_limit = limit;
@@ -181,10 +187,13 @@ impl Client {
         request: Request<impl BodySource>,
     ) -> Result<Response<ReceivedResponseBody>> {
         let (mut parts, body) = request.into_parts();
+        if let Some(value) = take_url_basic_auth(&mut parts.uri)? {
+            parts.headers.entry(AUTHORIZATION).or_insert(value);
+        }
+        parts.uri = self.hsts.upgrade(parts.uri)?;
         let mut body = Some(body);
-        // Loops the number of allowed redirections + 1
-        for _ in 0..(self.redirection_limit + 1) {
-            parts.uri = self.hsts.upgrade(parts.uri)?;
+        let mut redirects_left = self.redirection_limit;
+        loop {
             let mut empty = std::io::empty();
             let request_body: &mut dyn BodySource = match &mut body {
                 Some(body) => body,
@@ -214,18 +223,26 @@ impl Client {
             };
             let location = location.to_str().map_err(invalid_data_error)?;
             let uri = join_urls(request.uri(), location)?;
+            if redirects_left == 0 {
+                return Err(Error::other(format!(
+                    "The server exceeded the redirect limit of {}. The latest redirection target is {uri}",
+                    self.redirection_limit
+                )));
+            }
+            redirects_left -= 1;
             (parts, _) = request.into_parts();
+            let uri = self.hsts.upgrade(uri)?;
+            if Origin::from_uri(&parts.uri)? != Origin::from_uri(&uri)? {
+                parts.headers.remove(COOKIE);
+                parts.headers.remove(AUTHORIZATION);
+                parts.headers.remove(PROXY_AUTHORIZATION);
+            }
             parts.method = method;
             parts.uri = uri;
             parts.version = Version::default();
             parts.extensions.clear();
             body = None;
         }
-        Err(Error::other(format!(
-            "The server requested too many redirects ({}). The latest redirection target is {}",
-            self.redirection_limit + 1,
-            parts.uri
-        )))
     }
 
     fn single_request(
@@ -486,30 +503,48 @@ fn rustls_config() -> &'static Arc<ClientConfig> {
     })
 }
 
+fn take_url_basic_auth(uri: &mut Uri) -> Result<Option<HeaderValue>> {
+    let Some((userinfo, authority)) = uri
+        .authority()
+        .and_then(|authority| authority.as_str().rsplit_once('@'))
+    else {
+        return Ok(None);
+    };
+    let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let mut credentials: Vec<u8> = percent_decode_str(username).collect();
+    if credentials.contains(&b':') {
+        return Err(invalid_input_error(
+            "A Basic auth username cannot contain a colon",
+        ));
+    }
+    credentials.push(b':');
+    credentials.extend(percent_decode_str(password));
+    if credentials.iter().any(u8::is_ascii_control) {
+        return Err(invalid_input_error(
+            "Basic auth credentials cannot contain ASCII control characters",
+        ));
+    }
+    let authority = authority.parse().map_err(invalid_input_error)?;
+    let mut parts = take(uri).into_parts();
+    parts.authority = Some(authority);
+    *uri = Uri::from_parts(parts).map_err(invalid_input_error)?;
+
+    let mut value = String::from("Basic ");
+    STANDARD.encode_string(credentials, &mut value);
+    let mut value = HeaderValue::try_from(value).map_err(invalid_input_error)?;
+    value.set_sensitive(true);
+    Ok(Some(value))
+}
+
 fn join_urls(base: &Uri, relative: &str) -> Result<Uri> {
-    Uri::try_from(
-        Url::parse(&base.to_string())
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("Invalid base URL '{base}': {e}"),
-                )
-            })?
-            .join(relative)
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Invalid location header URL '{relative}': {e}"),
-                )
-            })?
-            .to_string(),
-    )
-    .map_err(|e| {
-        Error::new(
-            ErrorKind::InvalidData,
-            format!("Invalid location header URL '{relative}': {e}"),
-        )
-    })
+    let target = Url::parse(&base.to_string())
+        .map_err(invalid_input_error)?
+        .join(relative)
+        .map_err(invalid_data_error)?;
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err(invalid_data_error("Redirect URL contains credentials"));
+    }
+    Uri::try_from(target.to_string()).map_err(invalid_data_error)
 }
 
 #[cfg(test)]
@@ -586,6 +621,62 @@ mod tests {
 
     fn request(uri: &str) -> Request<std::io::Empty> {
         Request::builder().uri(uri).body(std::io::empty()).unwrap()
+    }
+
+    #[test]
+    fn credentials_stay_on_the_original_origin() -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0")?;
+        let target = TcpListener::bind("127.0.0.1:0")?;
+        let address = origin.local_addr()?;
+        let uri = format!("http://Aladdin:open%20sesame@{address}/");
+        let target_address = target.local_addr()?;
+        let credentials = [
+            ("authorization", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="),
+            ("cookie", "session=test"),
+            ("proxy-authorization", "Basic cHJveHk6dGVzdA=="),
+        ];
+        let server = thread::spawn(move || -> Result<()> {
+            let mut read = accept(&origin)?;
+            for location in ["/private".to_owned(), format!("http://{target_address}/")] {
+                let head = read_head(&mut read)?;
+                for (name, value) in credentials {
+                    assert!(head.contains(&format!("\r\n{name}: {value}\r\n")));
+                }
+                write!(
+                    read.get_mut(),
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                )?;
+            }
+            let mut read = accept(&target)?;
+            let head = read_head(&mut read)?;
+            for (name, _) in credentials {
+                assert!(!head.contains(&format!("\r\n{name}:")));
+            }
+            read.get_mut().write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        });
+        let mut request = request(&uri);
+        for (name, value) in &credentials[1..] {
+            request
+                .headers_mut()
+                .insert(*name, HeaderValue::from_static(value));
+        }
+        let response = Client::new()
+            .with_global_timeout(TIMEOUT)
+            .with_redirection_limit(2)
+            .request(request)?;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn basic_auth_rejects_invalid_credentials() {
+        for uri in [
+            "http://a%3Ab:secret@example.com/",
+            "http://a:secret%7F@example.com/",
+        ] {
+            let error = take_url_basic_auth(&mut uri.parse().unwrap()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
