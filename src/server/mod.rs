@@ -55,7 +55,7 @@ pub struct Server {
     socket_addrs: Vec<SocketAddr>,
     timeout: Option<Duration>,
     server: Option<HeaderValue>,
-    max_num_thread: Option<usize>,
+    max_concurrent_connections: Option<usize>,
 }
 
 type ConnectionHandler =
@@ -77,7 +77,7 @@ impl Server {
             socket_addrs: Vec::new(),
             timeout: None,
             server: None,
-            max_num_thread: None,
+            max_concurrent_connections: None,
         }
     }
 
@@ -107,26 +107,42 @@ impl Server {
         self
     }
 
-    /// Sets the number maximum number of threads this server can spawn.
+    /// Sets a connection limit shared by all listening addresses. By default, there is no limit.
+    ///
+    /// Each connection occupies a slot until its serving thread finishes, including while it
+    /// waits for another keep-alive request.
     #[inline]
-    pub fn with_max_concurrent_connections(mut self, max_num_thread: usize) -> Self {
-        self.max_num_thread = Some(max_num_thread);
+    pub fn with_max_concurrent_connections(mut self, limit: usize) -> Self {
+        self.max_concurrent_connections = Some(limit);
         self
     }
 
     /// Spawns the server by listening to the given addresses.
     ///
-    /// Note that this is not blocking.
+    /// Note that this method is not blocking.
     /// To wait for the server to terminate indefinitely, call [`join`](ListeningServer::join) on the result.
     pub fn spawn(self) -> Result<ListeningServer> {
+        if self.max_concurrent_connections == Some(0) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "the maximum number of concurrent connections must be greater than zero",
+            ));
+        }
+
+        let listeners = self
+            .socket_addrs
+            .into_iter()
+            .map(|addr| Ok((addr, TcpListener::bind(addr)?)))
+            .collect::<Result<Vec<_>>>()?;
         let timeout = self.timeout;
-        let thread_limit = self.max_num_thread.map(Semaphore::new);
-        let listener_threads = self.socket_addrs
+        let connection_limit = self
+            .max_concurrent_connections
+            .map(|limit| Arc::new(ConnectionLimit::new(limit)));
+        let listener_threads = listeners
                 .into_iter()
-                .map(|listener_addr| {
-                    let listener = TcpListener::bind(listener_addr)?;
+                .map(|(listener_addr, listener)| {
                     let thread_name = format!("{listener_addr}: listener thread of OxHTTP");
-                    let thread_limit = thread_limit.clone();
+                    let connection_limit = connection_limit.clone();
                     let serve_connection = Arc::clone(&self.serve_connection);
                     let server = self.server.clone();
                     ThreadBuilder::new().name(thread_name).spawn(move || {
@@ -144,11 +160,12 @@ impl Server {
                                         eprintln!("OxHTTP TCP error when attempting to set the TCP_NODELAY option: {error}");
                                     }
                                     let thread_name = format!("{peer_addr}: responding thread of OxHTTP");
-                                    let thread_guard = thread_limit.as_ref().map(|s| s.lock());
+                                    let permit = connection_limit.as_ref().map(ConnectionLimit::acquire);
                                     let serve_connection = Arc::clone(&serve_connection);
                                     let server = server.clone();
                                     if let Err(error) = ThreadBuilder::new().name(thread_name).spawn(
                                         move || {
+                                            let _permit = permit;
                                             if let Err(error) =
                                                 serve_connection(stream, timeout, server.as_ref())
                                             {
@@ -156,7 +173,6 @@ impl Server {
                                                     "OxHTTP TCP error when writing response to {peer_addr}: {error}"
                                                 )
                                             }
-                                            drop(thread_guard);
                                         }
                                     ) {
                                         eprintln!("OxHTTP thread spawn error: {error}");
@@ -373,50 +389,35 @@ impl ConnectionWatch {
     }
 }
 
-/// Dumb semaphore allowing to overflow capacity
-#[derive(Clone)]
-struct Semaphore {
-    inner: Arc<InnerSemaphore>,
+struct ConnectionLimit {
+    available: Mutex<usize>,
+    slot_available: Condvar,
 }
 
-struct InnerSemaphore {
-    count: Mutex<usize>,
-    capacity: usize,
-    condvar: Condvar,
-}
-
-impl Semaphore {
-    fn new(capacity: usize) -> Self {
+impl ConnectionLimit {
+    fn new(max: usize) -> Self {
         Self {
-            inner: Arc::new(InnerSemaphore {
-                count: Mutex::new(0),
-                capacity,
-                condvar: Condvar::new(),
-            }),
+            available: Mutex::new(max),
+            slot_available: Condvar::new(),
         }
     }
 
-    fn lock(&self) -> SemaphoreGuard {
-        let data = &self.inner;
-        *data
-            .condvar
-            .wait_while(data.count.lock().unwrap(), |count| *count >= data.capacity)
-            .unwrap() += 1;
-        SemaphoreGuard {
-            inner: Arc::clone(&self.inner),
-        }
+    fn acquire(self: &Arc<Self>) -> ConnectionPermit {
+        let mut available = self
+            .slot_available
+            .wait_while(self.available.lock().unwrap(), |available| *available == 0)
+            .unwrap();
+        *available -= 1;
+        ConnectionPermit(Arc::clone(self))
     }
 }
 
-struct SemaphoreGuard {
-    inner: Arc<InnerSemaphore>,
-}
+struct ConnectionPermit(Arc<ConnectionLimit>);
 
-impl Drop for SemaphoreGuard {
+impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        let data = &self.inner;
-        *data.count.lock().unwrap() -= 1;
-        data.condvar.notify_one();
+        *self.0.available.lock().unwrap() += 1;
+        self.0.slot_available.notify_one();
     }
 }
 
@@ -427,6 +428,22 @@ mod tests {
     use std::io::Read;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::thread::sleep;
+
+    #[test]
+    fn test_failed_bind_releases_earlier_listener() -> Result<()> {
+        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let first_addr = first.local_addr()?;
+        drop(first);
+
+        let result = Server::new(|_| Response::new(std::io::empty()))
+            .bind(first_addr)
+            .bind(occupied.local_addr()?)
+            .spawn();
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::AddrInUse);
+        let _rebound = TcpListener::bind(first_addr)?;
+        Ok(())
+    }
 
     #[test]
     fn test_regular_http_operations() -> Result<()> {
@@ -829,31 +846,38 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     }
 
     #[test]
-    fn test_thread_limit() -> Result<()> {
+    fn test_connection_limit_is_shared_across_listeners() -> Result<()> {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
         let server_port = 9996;
-        let request = b"GET / HTTP/1.1\nhost: localhost:9999\n\n";
-        let response = b"HTTP/1.1 200 OK\r\nserver: OxHTTP/1.0\r\ncontent-length: 4\r\n\r\nhome";
-        Server::new(|_| Response::builder().body(b"home".as_slice()).unwrap())
+        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let timeout = Duration::from_secs(5);
+        Server::new(|_| Response::new(b"".as_slice()))
             .bind((Ipv4Addr::LOCALHOST, server_port))
             .bind((Ipv6Addr::LOCALHOST, server_port))
-            .with_server_name("OxHTTP/1.0")
-            .unwrap()
-            .with_global_timeout(Duration::from_secs(1))
-            .with_max_concurrent_connections(2)
+            .with_global_timeout(timeout)
+            .with_max_concurrent_connections(1)
             .spawn()?;
-        sleep(Duration::from_millis(100)); // Makes sure the server is up
-        let streams = (0..128)
-            .map(|_| {
-                let mut stream = TcpStream::connect(("localhost", server_port))?;
-                stream.write_all(request)?;
-                Ok(stream)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for mut stream in streams {
-            let mut output = vec![b'\0'; response.len()];
-            stream.read_exact(&mut output)?;
-            assert_eq!(output, response);
-        }
+
+        let mut first = TcpStream::connect((Ipv4Addr::LOCALHOST, server_port))?;
+        first.set_read_timeout(Some(timeout))?;
+        first.write_all(request)?;
+        let mut output = [0; RESPONSE.len()];
+        first.read_exact(&mut output)?;
+        assert_eq!(output, RESPONSE);
+
+        let mut waiting = TcpStream::connect((Ipv6Addr::LOCALHOST, server_port))?;
+        waiting.write_all(request)?;
+        waiting.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let error = waiting.read(&mut output[..1]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::TimedOut | ErrorKind::WouldBlock
+        ));
+
+        drop(first);
+        waiting.set_read_timeout(Some(timeout))?;
+        waiting.read_exact(&mut output)?;
+        assert_eq!(output, RESPONSE);
         Ok(())
     }
 }
