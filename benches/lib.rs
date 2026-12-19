@@ -1,6 +1,8 @@
 use codspeed_criterion_compat::{criterion_group, criterion_main, Criterion};
-use oxhttp::model::{BodyFraming, BodySource, ReceivedBody, Request, Response, Uri};
+use http::{HeaderMap, HeaderValue};
+use oxhttp::model::{BodyFraming, BodySource, ReceivedBody, Request, Response, StatusCode, Uri};
 use oxhttp::{Client, Server};
+use std::cmp::min;
 use std::collections::HashSet;
 use std::io::{self, Cursor, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -42,7 +44,7 @@ fn client_server_no_body(c: &mut Criterion) {
 
 fn client_server_fixed_body(c: &mut Criterion) {
     let client = Client::new();
-    let body = vec![16u8; 1024];
+    let body = vec![16u8; 65536];
 
     c.bench_function("client_server_fixed_body", |b| {
         let uri = spawn_server_once(
@@ -53,7 +55,7 @@ fn client_server_fixed_body(c: &mut Criterion) {
             3457,
         );
         b.iter(|| {
-            client
+            let mut response = client
                 .request(
                     Request::builder()
                         .uri(uri.clone())
@@ -61,6 +63,8 @@ fn client_server_fixed_body(c: &mut Criterion) {
                         .unwrap(),
                 )
                 .unwrap();
+            let bytes = io::copy(response.body_mut(), &mut io::sink()).unwrap();
+            assert_eq!(bytes, 65536);
         })
     });
 }
@@ -71,21 +75,53 @@ fn client_server_chunked_body(c: &mut Criterion) {
             |mut request| {
                 let mut body = Vec::new();
                 request.body_mut().read_to_end(&mut body).unwrap();
-                Response::builder().body(io::empty()).unwrap()
+                Response::builder().body(ChunkedReader::new()).unwrap()
             },
             3458,
         );
         let client = Client::new();
         b.iter(|| {
-            client
+            let mut response = client
                 .request(
                     Request::builder()
                         .uri(uri.clone())
-                        .body(ChunkedReader::default())
+                        .body(ChunkedReader::new())
                         .unwrap(),
                 )
                 .unwrap();
+            let bytes = io::copy(response.body_mut(), &mut io::sink()).unwrap();
+            assert_eq!(bytes, 65536);
         })
+    });
+}
+
+fn client_server_keep_alive(c: &mut Criterion) {
+    c.bench_function("client_server_keep_alive", |b| {
+        let uri = spawn_server_once(
+            |_| {
+                Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(io::empty())
+                    .unwrap()
+            },
+            3459,
+        );
+        let client = Client::new();
+        let exchange = || {
+            let response = client
+                .request(
+                    Request::builder()
+                        .uri(uri.clone())
+                        .body(io::empty())
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        };
+
+        // Prime the connection before timing once the client supports reuse.
+        exchange();
+        b.iter(exchange);
     });
 }
 
@@ -93,29 +129,41 @@ criterion_group!(
     client_server,
     client_server_no_body,
     client_server_fixed_body,
-    client_server_chunked_body
+    client_server_chunked_body,
+    client_server_keep_alive,
 );
 
 criterion_main!(client_server);
 
-#[derive(Default)]
 struct ChunkedReader {
-    counter: usize,
+    remaining: usize,
+    trailers: HeaderMap,
+}
+
+impl ChunkedReader {
+    fn new() -> Self {
+        let mut trailers = HeaderMap::new();
+        trailers.append("foo", HeaderValue::from_static("bar"));
+        Self {
+            remaining: 65536,
+            trailers,
+        }
+    }
 }
 
 impl Read for ChunkedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.counter >= 10 {
-            return Ok(0);
-        }
-        self.counter += 1;
-        buf.fill(12);
-        Ok(buf.len())
+        let filled_len = min(min(buf.len(), 1024), self.remaining);
+        buf[..filled_len].fill(12);
+        self.remaining -= filled_len;
+        Ok(filled_len)
     }
 }
 
 impl BodySource for ChunkedReader {
     fn framing(&self) -> BodyFraming<'_> {
-        BodyFraming::Chunked { trailers: None }
+        BodyFraming::Chunked {
+            trailers: Some(&self.trailers),
+        }
     }
 }
