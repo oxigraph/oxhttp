@@ -1,5 +1,6 @@
 use crate::model::header::{
-    CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, EXPECT, HOST, PROXY_AUTHORIZATION, TE,
+    TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use crate::model::{BodyFraming, BodySource, HeaderMap, HeaderName, HeaderValue, Version};
 use crate::utils::invalid_input_error;
@@ -73,18 +74,22 @@ pub(crate) fn encode_body(
     };
     writer.write_all(b"0\r\n")?;
     if let Some(trailers) = trailers {
-        const RESERVED_TRAILERS: [HeaderName; 8] = [
+        const RESERVED_TRAILERS: [HeaderName; 12] = [
+            AUTHORIZATION,
             CONNECTION,
             CONTENT_LENGTH,
+            COOKIE,
             EXPECT,
             HOST,
+            HeaderName::from_static("keep-alive"),
+            PROXY_AUTHORIZATION,
             TE,
             TRAILER,
             TRANSFER_ENCODING,
             UPGRADE,
         ];
         for (name, value) in trailers {
-            if !RESERVED_TRAILERS.contains(name) && name.as_str() != "keep-alive" {
+            if !RESERVED_TRAILERS.contains(name) {
                 encode_header(name, value, writer)?;
             }
         }

@@ -64,11 +64,14 @@ fn does_request_must_include_body(method: &Method) -> bool {
 mod tests {
     use super::*;
     use crate::client::Client;
-    use crate::model::header::{ACCEPT, CONTENT_LANGUAGE};
+    use crate::model::header::{
+        ACCEPT, AUTHORIZATION, CONTENT_LANGUAGE, COOKIE, PROXY_AUTHORIZATION,
+    };
     use crate::model::{BodyFraming, HeaderMap, HeaderValue, Version};
     use std::io::{empty, Cursor, ErrorKind, Read};
     use std::net::{Ipv4Addr, TcpListener};
     use std::str;
+    use std::time::Duration;
 
     #[test]
     fn encode_get_request() -> Result<()> {
@@ -122,6 +125,9 @@ mod tests {
     fn encode_post_request_with_chunked() -> Result<()> {
         let mut trailers = HeaderMap::new();
         trailers.append(CONTENT_LANGUAGE, HeaderValue::from_static("foo"));
+        for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
+            trailers.insert(name, HeaderValue::from_static("test"));
+        }
 
         let mut request = Request::builder()
             .method(Method::POST)
@@ -140,19 +146,31 @@ mod tests {
     }
 
     #[test]
-    fn client_rejects_chunked_http_10_before_connecting() -> Result<()> {
+    fn client_rejects_unsupported_requests_before_connecting() -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
-        let request = Request::post(format!("http://{}/", listener.local_addr()?))
-            .version(Version::HTTP_10)
-            .body(SimpleTrailers {
-                read: b"content",
-                trailers: HeaderMap::new(),
-            })
-            .unwrap();
-        let error = Client::new().request(request).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        let uri = format!("http://{}/", listener.local_addr()?);
+        let client = Client::new().with_global_timeout(Duration::from_secs(3));
+        for (method, version) in [
+            (Method::POST, Version::HTTP_10),
+            (Method::TRACE, Version::HTTP_11),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(&uri)
+                .version(version)
+                .header(AUTHORIZATION, "test")
+                .body(SimpleTrailers {
+                    read: b"content",
+                    trailers: HeaderMap::new(),
+                })
+                .unwrap();
+            assert_eq!(
+                client.request(request).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
         Ok(())
     }
 

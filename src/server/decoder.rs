@@ -5,7 +5,7 @@ use crate::io::decoder::{
 use crate::model::header::HOST;
 use crate::model::uri::{Authority, Scheme};
 use crate::model::{Method, Request, Uri, Version};
-use crate::utils::invalid_data_error;
+use crate::utils::{invalid_data_error, unsupported_error};
 use httparse::ParserConfig;
 use std::io::{BufRead, BufReader, Result};
 use std::mem::MaybeUninit;
@@ -35,7 +35,7 @@ pub(super) fn decode_request_headers(reader: &mut impl BufRead) -> Result<Reques
             0 => Version::HTTP_10,
             1 => Version::HTTP_11,
             _ => {
-                return Err(invalid_data_error(format!(
+                return Err(unsupported_error(format!(
                     "Unsupported HTTP version {version}"
                 )))
             }

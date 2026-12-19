@@ -5,7 +5,7 @@ use crate::io::decoder::{
 };
 use crate::model::header::CONNECTION;
 use crate::model::{HeaderMap, Method, Response, StatusCode, Version};
-use crate::utils::invalid_data_error;
+use crate::utils::{invalid_data_error, unsupported_error};
 use httparse::ParserConfig;
 use std::io::{Error, ErrorKind, Result};
 use std::mem::MaybeUninit;
@@ -35,7 +35,7 @@ pub(super) fn decode_response(
         let version = match parsed.version {
             Some(0) => Version::HTTP_10,
             Some(1) => Version::HTTP_11,
-            _ => return Err(invalid_data_error("Unsupported HTTP response version")),
+            _ => return Err(unsupported_error("Unsupported HTTP response version")),
         };
         let mut response = Response::new(());
         *response.status_mut() = status;
@@ -43,8 +43,7 @@ pub(super) fn decode_response(
         decode_headers(parsed.headers, response.headers_mut())?;
         validate_transfer_encoding(version, response.headers())?;
         if status == StatusCode::SWITCHING_PROTOCOLS {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
+            return Err(unsupported_error(
                 "HTTP protocol upgrades are unsupported (101 Switching Protocols)",
             ));
         }
