@@ -1,21 +1,25 @@
 use crate::model::header::{
-    ACCEPT_CHARSET, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_REQUEST_HEADERS,
-    CONNECTION, CONTENT_LENGTH, DATE, EXPECT, HOST, ORIGIN, TE, TRAILER, TRANSFER_ENCODING,
-    UPGRADE, VIA,
+    CONNECTION, CONTENT_LENGTH, EXPECT, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
-use crate::model::{BodyFraming, BodySource, HeaderMap, HeaderName, Version};
+use crate::model::{BodyFraming, BodySource, HeaderMap, HeaderName, HeaderValue, Version};
 use crate::utils::invalid_input_error;
 use std::io::{copy, Error, ErrorKind, Read, Result, Write};
 
 pub(crate) fn encode_headers(headers: &HeaderMap, writer: &mut impl Write) -> Result<()> {
     for (name, value) in headers {
-        if !is_forbidden_name(name) {
-            write!(writer, "{name}: ")?;
-            writer.write_all(value.as_bytes())?;
-            write!(writer, "\r\n")?;
-        }
+        encode_header(name, value, writer)?;
     }
     Ok(())
+}
+
+pub(crate) fn encode_header(
+    name: &HeaderName,
+    value: &HeaderValue,
+    writer: &mut impl Write,
+) -> Result<()> {
+    write!(writer, "{name}: ")?;
+    writer.write_all(value.as_bytes())?;
+    writer.write_all(b"\r\n")
 }
 
 pub(crate) fn encode_body(
@@ -25,7 +29,10 @@ pub(crate) fn encode_body(
 ) -> Result<()> {
     if let BodyFraming::Fixed(length) = body.framing() {
         if must_include_body || length > 0 {
-            write!(writer, "content-length: {length}\r\n\r\n")?;
+            encode_header(&CONTENT_LENGTH, &HeaderValue::from(length), writer)?;
+        }
+        writer.write_all(b"\r\n")?;
+        if length > 0 {
             let copied = copy(&mut body.take(length), writer)?;
             if copied != length {
                 return Err(Error::new(
@@ -33,61 +40,56 @@ pub(crate) fn encode_body(
                     format!("Expected {length} body bytes, read {copied}"),
                 ));
             }
-        } else {
-            write!(writer, "\r\n")?;
         }
-    } else {
-        write!(writer, "transfer-encoding: chunked\r\n\r\n")?;
-        let mut buffer = [0; 4096];
-        loop {
-            let mut read = 0;
-            while read < buffer.len() {
-                // We try to avoid too small chunks
-                let new_read = body.read(&mut buffer[read..])?;
-                if new_read == 0 {
-                    break; // EOF
-                }
-                read += new_read;
-            }
-            write!(writer, "{read:X}\r\n")?;
-            writer.write_all(&buffer[..read])?;
-            if read == 0 {
-                break; // Done
-            } else {
-                write!(writer, "\r\n")?;
-            }
-        }
-        let BodyFraming::Chunked { trailers } = body.framing() else {
-            return Err(invalid_input_error("Body framing changed during encoding"));
-        };
-        if let Some(trailers) = trailers {
-            encode_headers(trailers, writer)?;
-        }
-        write!(writer, "\r\n")?;
+        return Ok(());
     }
-    Ok(())
-}
 
-/// Checks if it is a [forbidden header name](https://fetch.spec.whatwg.org/#forbidden-header-name)
-///
-/// We removed some of them not managed by this library (`Access-Control-Request-Headers`, `Access-Control-Request-Method`, `DNT`, `Cookie`, `Cookie2`, `Referer`, `Proxy-`, `Sec-`, `Via`...)
-fn is_forbidden_name(header: &HeaderName) -> bool {
-    header == ACCEPT_CHARSET
-        || header == ACCEPT_ENCODING
-        || header == ACCESS_CONTROL_REQUEST_HEADERS
-        || header == ACCESS_CONTROL_ALLOW_METHODS
-        || header == CONNECTION
-        || header == CONTENT_LENGTH
-        || header == DATE
-        || header == EXPECT
-        || header == HOST
-        || header.as_str() == "keep-alive"
-        || header == ORIGIN
-        || header == TE
-        || header == TRAILER
-        || header == TRANSFER_ENCODING
-        || header == UPGRADE
-        || header == VIA
+    encode_header(
+        &TRANSFER_ENCODING,
+        &HeaderValue::from_static("chunked"),
+        writer,
+    )?;
+    writer.write_all(b"\r\n")?;
+    let mut buffer = [0; 4096];
+    loop {
+        let mut read = 0;
+        while read < buffer.len() {
+            // We try to avoid too small chunks
+            let new_read = body.read(&mut buffer[read..])?;
+            if new_read == 0 {
+                break; // EOF
+            }
+            read += new_read;
+        }
+        if read == 0 {
+            break;
+        }
+        write!(writer, "{read:X}\r\n")?;
+        writer.write_all(&buffer[..read])?;
+        writer.write_all(b"\r\n")?;
+    }
+    let BodyFraming::Chunked { trailers } = body.framing() else {
+        return Err(invalid_input_error("Body framing changed during encoding"));
+    };
+    writer.write_all(b"0\r\n")?;
+    if let Some(trailers) = trailers {
+        const RESERVED_TRAILERS: [HeaderName; 8] = [
+            CONNECTION,
+            CONTENT_LENGTH,
+            EXPECT,
+            HOST,
+            TE,
+            TRAILER,
+            TRANSFER_ENCODING,
+            UPGRADE,
+        ];
+        for (name, value) in trailers {
+            if !RESERVED_TRAILERS.contains(name) && name.as_str() != "keep-alive" {
+                encode_header(name, value, writer)?;
+            }
+        }
+    }
+    writer.write_all(b"\r\n")
 }
 
 pub(crate) fn serialize_version(version: Version) -> Result<&'static str> {

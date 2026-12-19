@@ -1,5 +1,6 @@
 //! Shared HTTP wire-format helpers.
 
+pub(crate) mod content_encoding;
 pub(crate) mod decoder;
 pub(crate) mod encoder;
 

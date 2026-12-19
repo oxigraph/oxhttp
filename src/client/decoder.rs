@@ -1,6 +1,8 @@
 use super::body::ReceivedResponseBody;
 use super::pool::Lease;
-use crate::io::decoder::{decode_headers, read_header_bytes, DEFAULT_SIZE};
+use crate::io::decoder::{
+    decode_headers, read_header_bytes, validate_transfer_encoding, DEFAULT_SIZE,
+};
 use crate::model::header::CONNECTION;
 use crate::model::{HeaderMap, Method, Response, StatusCode, Version};
 use crate::utils::invalid_data_error;
@@ -13,7 +15,7 @@ pub(super) fn decode_response(
     method: &Method,
     keep_alive: bool,
 ) -> Result<Response<ReceivedResponseBody>> {
-    let parts = loop {
+    let mut parts = loop {
         let buffer = read_header_bytes(lease.reader_mut().unwrap())?;
         let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
         let mut parsed = httparse::Response::new(&mut []);
@@ -30,12 +32,6 @@ pub(super) fn decode_response(
                 .ok_or_else(|| invalid_data_error("Missing HTTP response status"))?,
         )
         .map_err(invalid_data_error)?;
-        if status == StatusCode::SWITCHING_PROTOCOLS {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "HTTP protocol upgrades are unsupported (101 Switching Protocols)",
-            ));
-        }
         let version = match parsed.version {
             Some(0) => Version::HTTP_10,
             Some(1) => Version::HTTP_11,
@@ -45,6 +41,13 @@ pub(super) fn decode_response(
         *response.status_mut() = status;
         *response.version_mut() = version;
         decode_headers(parsed.headers, response.headers_mut())?;
+        validate_transfer_encoding(version, response.headers())?;
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "HTTP protocol upgrades are unsupported (101 Switching Protocols)",
+            ));
+        }
         if !status.is_informational() {
             break response.into_parts().0;
         }
@@ -61,7 +64,7 @@ pub(super) fn decode_response(
         && !has_connection_token(&parts.headers, "close")
         && (parts.version == Version::HTTP_11
             || has_connection_token(&parts.headers, "keep-alive"));
-    let body = ReceivedResponseBody::new(&parts.headers, lease, bodyless, reusable)?;
+    let body = ReceivedResponseBody::new(&mut parts.headers, lease, bodyless, reusable)?;
     Ok(Response::from_parts(parts, body))
 }
 
@@ -84,6 +87,8 @@ mod tests {
     use crate::model::HeaderName;
     #[cfg(feature = "server")]
     use crate::server::encoder::encode_response;
+    #[cfg(feature = "flate2")]
+    use flate2::{write::ZlibEncoder, Compression};
     use std::io::{BufRead, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
@@ -152,6 +157,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_transfer_encoding_on_http_10_responses_and_closes() -> Result<()> {
+        for (method, wire) in [
+            (
+                Method::GET,
+                b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    .as_slice(),
+            ),
+            (
+                Method::HEAD,
+                b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            ),
+            (
+                Method::GET,
+                b"HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n",
+            ),
+        ] {
+            let pool = Pool::default();
+            let (lease, mut peer, _) = response_connection(&pool, wire)?;
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+            let error = super::decode_response(lease, &method, true).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(peer.read(&mut [0])?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn decode_response_without_payload() -> Result<()> {
         let response = decode_response(b"HTTP/1.1 404 Not Found\r\n\r\n".as_slice())?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -168,6 +200,15 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(CONTENT_TYPE).unwrap(), "text/plain");
         assert_eq!(response.into_body().to_string()?, "testbodybody");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_response_with_equal_content_lengths() -> Result<()> {
+        let response = decode_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4, 4\r\n\r\nbody")?;
+        assert_eq!(response.headers()["content-length"], "4");
+        assert_eq!(response.body().len(), Some(4));
+        assert_eq!(response.into_body().to_string()?, "body");
         Ok(())
     }
 
@@ -199,7 +240,7 @@ mod tests {
         let mut response = decode_response(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello")?;
         response.body_mut().read_exact(&mut [0; 2])?;
 
-        let encoded = encode_response(&mut response, Vec::new(), false)?;
+        let encoded = encode_response(&mut response, Vec::new(), Version::HTTP_11, false)?;
         assert_eq!(encoded, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nllo");
         Ok(())
     }
@@ -210,24 +251,94 @@ mod tests {
         let encoded = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\ntest: foo\r\n\r\n";
         let mut response = decode_response(encoded)?;
 
-        assert_eq!(encode_response(&mut response, Vec::new(), false)?, encoded);
+        assert_eq!(
+            encode_response(&mut response, Vec::new(), Version::HTTP_11, false)?,
+            encoded
+        );
         Ok(())
     }
 
     #[test]
     #[cfg(feature = "flate2")]
-    fn decode_gzip_response() -> Result<()> {
-        let response = decode_response(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-encoding: gzip\r\ncontent-length: 23\r\n\r\n\x1f\x8b\x08\x00\xac\x94\xdfd\x02\xffK\xcb\xcf\x07\x00!es\x8c\x03\x00\x00\x00".as_slice())?;
-        assert_eq!(response.into_body().to_string()?, "foo");
+    fn decode_multimember_gzip_response() -> Result<()> {
+        let mut wire =
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nContent-Length: 46\r\n\r\n".to_vec();
+        wire.extend(GZIP_FOO);
+        wire.extend(GZIP_FOO);
+        assert_eq!(decode_response(&wire)?.into_body().to_string()?, "foofoo");
         Ok(())
     }
 
     #[test]
     #[cfg(feature = "flate2")]
     fn decode_deflate_response() -> Result<()> {
-        let response = decode_response(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-encoding: deflate\r\ncontent-length: 5\r\n\r\nK\xcb\xcf\x07\x00".as_slice())?;
-        assert_eq!(response.into_body().to_string()?, "foo");
+        let mut wire = b"HTTP/1.1 200 OK\r\nContent-Encoding: Deflate\r\n\r\n".to_vec();
+        wire.extend(zlib(b"foo")?);
+        assert_eq!(decode_response(&wire)?.into_body().to_string()?, "foo");
         Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "flate2")]
+    fn decode_stacked_codings_in_reverse_order() -> Result<()> {
+        let encoded = zlib(GZIP_FOO)?;
+        for headers in [
+            "Content-Encoding: gzip, \tDeFlAtE\r\n",
+            "Content-Encoding: gzip\r\nContent-Encoding: deflate\r\n",
+        ] {
+            let mut wire = format!("HTTP/1.1 200 OK\r\n{headers}\r\n").into_bytes();
+            wire.extend(&encoded);
+            assert_eq!(decode_response(&wire)?.into_body().to_string()?, "foo");
+        }
+
+        let mut wire = b"HTTP/1.1 200 OK\r\nContent-Encoding: other, deflate\r\n\r\n".to_vec();
+        wire.extend(&encoded);
+        assert_eq!(decode_response(&wire)?.into_body().to_vec()?, encoded);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "flate2")]
+    fn compressed_bodies_check_the_http_message_boundary() -> Result<()> {
+        let deflate = zlib(b"foo")?;
+        for (coding, encoded) in [("gzip", GZIP_FOO), ("deflate", deflate.as_slice())] {
+            let mut wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n",
+                encoded.len()
+            )
+            .into_bytes();
+            wire.extend(encoded);
+            wire.extend(b"\r\n");
+            let mut complete = wire.clone();
+            complete.extend(b"0\r\nX-Test: yes\r\n\r\n");
+            let mut body = decode_response(&complete)?.into_body();
+            let mut decoded = String::new();
+            body.read_to_string(&mut decoded)?;
+            assert_eq!(decoded, "foo");
+            assert_eq!(body.trailers().unwrap()["x-test"], "yes");
+            assert_eq!(body.read(&mut [0])?, 0);
+
+            assert!(decode_response(&wire)?.into_body().to_vec().is_err());
+            wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\n\r\n",
+                encoded.len() + 1
+            )
+            .into_bytes();
+            wire.extend(encoded);
+            assert!(decode_response(&wire)?.into_body().to_vec().is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "flate2")]
+    const GZIP_FOO: &[u8] =
+        b"\x1f\x8b\x08\x00\xac\x94\xdfd\x02\xffK\xcb\xcf\x07\x00!es\x8c\x03\x00\x00\x00";
+
+    #[cfg(feature = "flate2")]
+    fn zlib(data: &[u8]) -> Result<Vec<u8>> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data)?;
+        encoder.finish()
     }
 
     #[test]

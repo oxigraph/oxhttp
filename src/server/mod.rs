@@ -230,10 +230,18 @@ fn accept_request<B: BodySource>(
                 return if error.kind() == ErrorKind::ConnectionAborted {
                     Ok(())
                 } else {
-                    write_response(&writer, build_error(error), server, true, None)
+                    write_response(
+                        &writer,
+                        build_error(error),
+                        server,
+                        Version::HTTP_11,
+                        true,
+                        None,
+                    )
                 }
             }
         };
+        let request_version = request.version();
         let mut expect_continue = false;
         for expectation in parse_expect(request.headers()) {
             if !expectation.eq_ignore_ascii_case(b"100-continue") {
@@ -247,6 +255,7 @@ fn accept_request<B: BodySource>(
                         ),
                     ),
                     server,
+                    request_version,
                     true,
                     None,
                 );
@@ -256,15 +265,24 @@ fn accept_request<B: BodySource>(
 
         let mut request = match decode_request_body(request, reader, Arc::clone(&writer)) {
             Ok(request) => request,
-            Err(error) => return write_response(&writer, build_error(error), server, true, None),
+            Err(error) => {
+                return write_response(
+                    &writer,
+                    build_error(error),
+                    server,
+                    request_version,
+                    true,
+                    None,
+                )
+            }
         };
-        let close = request.version() <= Version::HTTP_10
+        let close = request_version == Version::HTTP_10
             || request
                 .headers()
                 .get(CONNECTION)
                 .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"close"));
         let returned_reader = (!close).then(|| request.body_mut().return_reader_on_drop());
-        let pending_continue = if expect_continue && request.version() >= Version::HTTP_11 {
+        let pending_continue = if expect_continue && request_version == Version::HTTP_11 {
             request.body_mut().expect_continue()
         } else {
             None
@@ -273,12 +291,14 @@ fn accept_request<B: BodySource>(
             .extensions_mut()
             .insert(ConnectionWatch(Arc::downgrade(&writer)));
         let response = on_request(request);
-        let next_reader =
-            returned_reader.and_then(|reader| reader.try_recv().ok()?.into_drained_reader());
+        let next_reader = returned_reader
+            .filter(|_| response.version() != Version::HTTP_10)
+            .and_then(|reader| reader.try_recv().ok()?.into_drained_reader());
         write_response(
             &writer,
             response,
             server,
+            request_version,
             next_reader.is_none(),
             pending_continue.as_ref(),
         )?;
@@ -308,20 +328,18 @@ fn write_response(
     stream: &TcpStream,
     mut response: Response<impl BodySource>,
     server: Option<&HeaderValue>,
+    request_version: Version,
     close: bool,
     pending_continue: Option<&PendingContinue>,
 ) -> Result<()> {
+    let headers = response.headers_mut();
     if let Some(server) = server {
-        response
-            .headers_mut()
-            .entry(SERVER)
-            .or_insert_with(|| server.clone());
+        headers.entry(SERVER).or_insert_with(|| server.clone());
     }
     let capacity = if pending_continue.is_some_and(PendingContinue::is_pending) {
         // Keep the entire header section buffered until the response body can
         // start reading the request, even when the response has large headers.
-        let header_bytes = response
-            .headers()
+        let header_bytes = headers
             .iter()
             .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + b": \r\n".len())
             .sum::<usize>();
@@ -338,6 +356,7 @@ fn write_response(
                 pending_continue,
             },
         ),
+        request_version,
         close,
     )?
     .flush()
@@ -694,6 +713,71 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
     #[cfg(feature = "flate2")]
     #[test]
+    fn test_read_compressed_request_after_continue() -> Result<()> {
+        use flate2::write::{GzEncoder, ZlibEncoder};
+        use flate2::Compression;
+
+        let mut gzip_members = Vec::new();
+        for word in [b"hello", b"world"] {
+            let mut gzip = GzEncoder::new(&mut gzip_members, Compression::default());
+            gzip.write_all(word)?;
+            gzip.finish()?;
+        }
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(&gzip_members)?;
+        let compressed = zlib.finish()?;
+
+        let response = test_exchange(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Encoding: GZIP, Deflate\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            |mut request| {
+                let mut decoded = Vec::new();
+                request.body_mut().read_to_end(&mut decoded).unwrap();
+                assert_eq!(request.body().trailers().unwrap()["x-test"], "yes");
+                Response::new(Cursor::new(decoded))
+            },
+            |client| {
+                read_continue(client)?;
+                write!(client, "{:X}\r\n", compressed.len())?;
+                client.write_all(&compressed)?;
+                client.write_all(b"\r\n0\r\nX-Test: yes\r\n\r\n")
+            },
+        )?;
+        assert!(response.ends_with("\r\n\r\nhelloworld"));
+        Ok(())
+    }
+
+    #[cfg(feature = "flate2")]
+    #[test]
+    fn test_read_compressed_request_with_incomplete_framing() -> Result<()> {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(b"hello")?;
+        let compressed = zlib.finish()?;
+        let response = test_exchange(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            |request| {
+                assert!(request.into_body().to_vec().is_err());
+                Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(b"incomplete".as_slice())
+                    .unwrap()
+            },
+            |client| {
+                write!(client, "{:X}\r\n", compressed.len())?;
+                client.write_all(&compressed)?;
+                client.write_all(b"\r\n")?;
+                client.shutdown(Shutdown::Write)
+            },
+        )?;
+        assert!(response.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(response.ends_with("\r\n\r\nincomplete"));
+        Ok(())
+    }
+
+    #[cfg(feature = "flate2")]
+    #[test]
     fn test_reuse_after_draining_buffered_compressed_request_body() -> Result<()> {
         use flate2::write::GzEncoder;
         use flate2::Compression;
@@ -768,6 +852,80 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
             ["GET / HTTP/1.1\nhost: localhost:9999\nfoo\n\n"],
             ["HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-type: text/plain; charset=utf-8\r\nserver: OxHTTP/1.0\r\ncontent-length: 19\r\n\r\ninvalid header name"],
         )
+    }
+
+    #[test]
+    fn test_server_sends_handler_headers_and_manages_response_framing() -> Result<()> {
+        use crate::model::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+
+        let response = serve_test_requests(
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            |_| {
+                Response::builder()
+                    .header("accept-encoding", "gzip")
+                    .header("date", "Sun, 06 Nov 1994 08:49:37 GMT")
+                    .header(CONNECTION, "keep-alive")
+                    .header(CONTENT_LENGTH, "0")
+                    .header(TRANSFER_ENCODING, "chunked")
+                    .body(b"test".as_slice())
+                    .unwrap()
+            },
+        )?;
+        assert_eq!(
+            response,
+            concat!(
+                "HTTP/1.1 200 OK\r\nconnection: close\r\naccept-encoding: gzip\r\n",
+                "date: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 4\r\n\r\ntest"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_reject_http_10_request_with_transfer_encoding() -> Result<()> {
+        let response = serve_test_requests(
+            b"POST / HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+            |_| -> Response<std::io::Empty> { panic!("Invalid request reached the handler") },
+        )?;
+        assert!(response.starts_with("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_stream_response_with_http_10_on_either_side() -> Result<()> {
+        use crate::model::BodyFraming;
+
+        struct Stream(&'static [u8]);
+
+        impl Read for Stream {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.0.read(buf)
+            }
+        }
+
+        impl BodySource for Stream {
+            fn framing(&self) -> BodyFraming<'_> {
+                BodyFraming::Chunked { trailers: None }
+            }
+        }
+
+        for (request_version, response_version, status_line) in [
+            ("HTTP/1.0", Version::HTTP_11, "HTTP/1.1 200 OK"),
+            ("HTTP/1.1", Version::HTTP_10, "HTTP/1.0 200 OK"),
+        ] {
+            let request = format!("GET / {request_version}\r\nHost: localhost\r\n\r\n");
+            let response = serve_test_requests(request.as_bytes(), move |_| {
+                Response::builder()
+                    .version(response_version)
+                    .body(Stream(b"streamed"))
+                    .unwrap()
+            })?;
+            assert_eq!(
+                response,
+                format!("{status_line}\r\nconnection: close\r\n\r\nstreamed")
+            );
+        }
+        Ok(())
     }
 
     #[test]

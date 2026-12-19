@@ -1,5 +1,5 @@
 use crate::model::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
-use crate::model::{HeaderMap, HeaderName, HeaderValue};
+use crate::model::{HeaderMap, HeaderName, HeaderValue, Version};
 use crate::utils::invalid_data_error;
 use httparse::Header;
 use std::cmp::min;
@@ -43,33 +43,64 @@ pub(crate) enum TransferFraming {
     Chunked,
 }
 
-pub(crate) fn transfer_framing(headers: &HeaderMap) -> Result<Option<TransferFraming>> {
-    let content_length = unique_header(headers, &CONTENT_LENGTH)?;
-    let transfer_encoding = unique_header(headers, &TRANSFER_ENCODING)?;
-    match (content_length, transfer_encoding) {
-        (Some(_), Some(_)) => Err(invalid_data_error(
+pub(crate) fn validate_transfer_encoding(version: Version, headers: &HeaderMap) -> Result<()> {
+    if version == Version::HTTP_10 && headers.contains_key(TRANSFER_ENCODING) {
+        return Err(invalid_data_error(
+            "Transfer-Encoding is not allowed in HTTP/1.0 messages",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn transfer_framing(headers: &mut HeaderMap) -> Result<Option<TransferFraming>> {
+    let Some(transfer_encoding) = unique_header(headers, &TRANSFER_ENCODING)? else {
+        return Ok(content_length(headers)?.map(TransferFraming::Fixed));
+    };
+    if headers.contains_key(CONTENT_LENGTH) {
+        return Err(invalid_data_error(
             "Transfer-Encoding and Content-Length should not be set at the same time",
-        )),
-        (Some(content_length), None) => {
-            let len = content_length
-                .to_str()
-                .map_err(invalid_data_error)?
-                .parse::<u64>()
-                .map_err(invalid_data_error)?;
-            Ok(Some(TransferFraming::Fixed(len)))
-        }
-        (None, Some(transfer_encoding)) => {
-            if transfer_encoding.as_ref().eq_ignore_ascii_case(b"chunked") {
-                Ok(Some(TransferFraming::Chunked))
-            } else {
-                Err(invalid_data_error(format!(
-                    "Transfer-Encoding: {} is not supported",
-                    transfer_encoding.to_str().map_err(invalid_data_error)?
-                )))
+        ));
+    }
+    if transfer_encoding.as_ref().eq_ignore_ascii_case(b"chunked") {
+        return Ok(Some(TransferFraming::Chunked));
+    }
+    Err(invalid_data_error(format!(
+        "Transfer-Encoding: {} is not supported",
+        transfer_encoding.to_str().map_err(invalid_data_error)?
+    )))
+}
+
+fn content_length(headers: &mut HeaderMap) -> Result<Option<u64>> {
+    let Some(first) = headers.get(CONTENT_LENGTH) else {
+        return Ok(None);
+    };
+    let fields = headers.get_all(CONTENT_LENGTH);
+    let normalize = first.as_bytes().contains(&b',') || fields.iter().nth(1).is_some();
+    let mut length = None;
+    for field in fields {
+        let value = field.to_str().map_err(invalid_data_error)?;
+        for member in value.split(',') {
+            let member = member.trim_matches([' ', '\t']);
+            if member.is_empty() {
+                continue;
+            }
+            if member.starts_with('+') {
+                return Err(invalid_data_error("Invalid Content-Length value"));
+            }
+            let parsed = member.parse::<u64>().map_err(invalid_data_error)?;
+            if length
+                .replace(parsed)
+                .is_some_and(|length| length != parsed)
+            {
+                return Err(invalid_data_error("Conflicting Content-Length values"));
             }
         }
-        (None, None) => Ok(None),
     }
+    let length = length.ok_or_else(|| invalid_data_error("Empty Content-Length value"))?;
+    if normalize {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    }
+    Ok(Some(length))
 }
 
 pub(crate) fn read_fixed_body(
@@ -234,6 +265,49 @@ impl ChunkedDecoder {
                 self.trailers = Some(trailers);
                 return Ok(0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_equal_content_lengths() -> Result<()> {
+        for values in [["4, 4", "4"], ["004", "4"], ["4, \t, 004", "4,"]] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CONTENT_LENGTH, HeaderValue::from_static(value));
+            }
+            assert!(matches!(
+                transfer_framing(&mut headers)?,
+                Some(TransferFraming::Fixed(4))
+            ));
+            assert_eq!(headers.get_all(CONTENT_LENGTH).iter().count(), 1);
+            assert_eq!(headers[CONTENT_LENGTH], "4");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_content_lengths() {
+        for value in [
+            "+4",
+            "-0",
+            "",
+            ", \t,",
+            "4 4",
+            "4, +4",
+            "4, 5",
+            "18446744073709551616",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static(value));
+            let Err(error) = transfer_framing(&mut headers) else {
+                panic!("Invalid Content-Length accepted: {value:?}");
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
         }
     }
 }
