@@ -7,18 +7,21 @@ mod decoder;
 mod encoder;
 mod hsts;
 mod pool;
+mod redirect;
 mod stream;
 
 use self::decoder::{decode_response, has_connection_token};
 use self::encoder::send_request;
 use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
+use self::redirect::RedirectBody;
 use self::stream::ConnectionReader;
+use self::upload::send_request;
 use crate::model::header::{
     InvalidHeaderValue, ACCEPT_CHARSET, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_REQUEST_HEADERS, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, DATE,
-    EXPECT, HOST, LOCATION, ORIGIN, PROXY_AUTHORIZATION, RANGE, TE, TRAILER, TRANSFER_ENCODING,
-    UPGRADE, USER_AGENT, VIA,
+    ACCESS_CONTROL_REQUEST_HEADERS, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LANGUAGE,
+    CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, COOKIE, DATE, EXPECT, HOST, LOCATION, ORIGIN,
+    PROXY_AUTHORIZATION, RANGE, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, USER_AGENT, VIA,
 };
 use crate::model::uri::Scheme;
 use crate::model::{
@@ -177,8 +180,9 @@ impl Client {
         Ok(self)
     }
 
-    /// Sets the number of time a redirection should be followed.
-    /// By default, the redirections are not followed (limit = 0).
+    /// Sets the maximum number of redirects to follow.
+    /// With the default limit of zero, the client returns redirect responses to the caller.
+    /// Redirects that preserve the body can replay up to 64 KiB.
     #[inline]
     pub fn with_redirection_limit(mut self, limit: usize) -> Self {
         self.redirection_limit = limit;
@@ -190,39 +194,41 @@ impl Client {
         &self,
         request: Request<impl BodySource>,
     ) -> Result<Response<ReceivedResponseBody>> {
+        if request.method() == Method::TRACE {
+            return Err(unsupported_error("TRACE requests are not supported"));
+        }
+        if request.method() == Method::CONNECT {
+            return Err(unsupported_error("CONNECT tunnels are not supported"));
+        }
         let (mut parts, body) = request.into_parts();
         if let Some(value) = take_url_basic_auth(&mut parts.uri)? {
             parts.headers.entry(AUTHORIZATION).or_insert(value);
         }
         parts.uri = self.hsts.upgrade(parts.uri)?;
-        let mut body = Some(body);
+        let mut body = Some(RedirectBody::new(body, self.redirection_limit > 0));
         let mut redirects_left = self.redirection_limit;
+        let mut empty = std::io::empty();
         loop {
-            let mut empty = std::io::empty();
             let request_body: &mut dyn BodySource = match &mut body {
                 Some(body) => body,
                 None => &mut empty,
             };
             let mut request = Request::from_parts(parts, request_body);
-            let previous_method = request.method().clone();
             let response = self.single_request(&mut request)?;
             self.hsts.learn(request.uri(), response.headers());
-            let Some(location) = response.headers().get(LOCATION) else {
+            let Some(location) = response
+                .headers()
+                .get(LOCATION)
+                .filter(|_| self.redirection_limit > 0)
+            else {
                 return Ok(response);
             };
-            let method = match response.status() {
-                StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
-                    if previous_method == Method::HEAD {
-                        Method::HEAD
-                    } else {
-                        Method::GET
-                    }
+            let rewrite_to_get = match response.status() {
+                StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => {
+                    request.method() == Method::POST
                 }
-                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
-                    if previous_method.is_safe() =>
-                {
-                    previous_method
-                }
+                StatusCode::SEE_OTHER => !matches!(*request.method(), Method::GET | Method::HEAD),
+                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
                 _ => return Ok(response),
             };
             let location = location.to_str().map_err(invalid_data_error)?;
@@ -239,13 +245,24 @@ impl Client {
             if Origin::from_uri(&parts.uri)? != Origin::from_uri(&uri)? {
                 parts.headers.remove(COOKIE);
                 parts.headers.remove(AUTHORIZATION);
-                parts.headers.remove(PROXY_AUTHORIZATION);
             }
-            parts.method = method;
+            if rewrite_to_get {
+                parts.method = Method::GET;
+                body = None;
+                for name in [
+                    CONTENT_ENCODING,
+                    CONTENT_LANGUAGE,
+                    CONTENT_LOCATION,
+                    CONTENT_TYPE,
+                ] {
+                    parts.headers.remove(name);
+                }
+            } else if let Some(body) = &mut body {
+                body.rewind()?;
+            }
             parts.uri = uri;
             parts.version = Version::default();
             parts.extensions.clear();
-            body = None;
         }
     }
 
@@ -279,6 +296,7 @@ impl Client {
             EXPECT,
             HOST,
             ORIGIN,
+            PROXY_AUTHORIZATION,
             TE,
             TRAILER,
             TRANSFER_ENCODING,
@@ -673,6 +691,88 @@ mod tests {
     }
 
     #[test]
+    fn redirects_follow_fetch_method_and_body_rules() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let uri = format!("http://{}/", listener.local_addr()?);
+        let body_headers = [
+            ("content-encoding", "gzip"),
+            ("content-language", "en"),
+            ("content-location", "/representation"),
+            ("content-type", "application/octet-stream"),
+        ];
+        let cases = [
+            (301, "POST", b"body".as_slice(), Some("GET")),
+            (302, "DELETE", b"body".as_slice(), Some("DELETE")),
+            (303, "PUT", b"body".as_slice(), Some("GET")),
+            (303, "HEAD", b"".as_slice(), Some("HEAD")),
+            (307, "POST", b"body".as_slice(), Some("POST")),
+            (308, "PATCH", b"body".as_slice(), Some("PATCH")),
+            (302, "POST", b"body".as_slice(), None),
+        ];
+        let server = thread::spawn(move || -> Result<()> {
+            for (status, method, body, redirected_method) in cases {
+                let mut reader = accept(&listener)?;
+                assert!(read_head(&mut reader)?.starts_with(&format!("{method} / HTTP/1.1\r\n")));
+                let mut received = vec![0; body.len()];
+                reader.read_exact(&mut received)?;
+                assert_eq!(received, body);
+                let redirect_body = if redirected_method.is_some() {
+                    ""
+                } else {
+                    "redirect response"
+                };
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status} Redirect\r\nLocation: /next\r\nContent-Length: {}\r\n\r\n{redirect_body}",
+                    redirect_body.len()
+                )?;
+                let Some(redirected_method) = redirected_method else {
+                    continue;
+                };
+                let head = read_head(&mut reader)?;
+                assert!(head.starts_with(&format!("{redirected_method} /next HTTP/1.1\r\n")));
+                let preserves_body = method == redirected_method;
+                for (name, value) in body_headers {
+                    assert_eq!(
+                        head.contains(&format!("\r\n{name}: {value}\r\n")),
+                        preserves_body
+                    );
+                }
+                if preserves_body {
+                    received.fill(0);
+                    reader.read_exact(&mut received)?;
+                    assert_eq!(received, body);
+                } else {
+                    assert!(!head.contains("\r\ncontent-length:"));
+                }
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")?;
+            }
+            Ok(())
+        });
+        for (status, method, body, redirected_method) in cases {
+            let mut client = Client::new().with_global_timeout(TIMEOUT);
+            if redirected_method.is_some() {
+                client = client.with_redirection_limit(1);
+            }
+            let mut request = Request::builder().method(method).uri(&uri);
+            for (name, value) in body_headers {
+                request = request.header(name, value);
+            }
+            let response = client.request(request.body(body).unwrap())?;
+            if redirected_method.is_some() {
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            } else {
+                assert_eq!(response.status().as_u16(), status);
+                assert_eq!(response.headers()[LOCATION], "/next");
+                assert_eq!(response.into_body().to_string()?, "redirect response");
+            }
+        }
+        server.join().unwrap()
+    }
+
+    #[test]
     fn client_prepares_managed_request_headers() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
@@ -684,6 +784,7 @@ mod tests {
             assert!(head.contains("\r\ncontent-length: 4\r\n"));
             assert!(!head.contains("placeholder"));
             assert!(!head.contains("\r\nexpect:"));
+            assert!(!head.contains("\r\nproxy-authorization:"));
             assert!(!head.contains("\r\ntransfer-encoding:"));
             let mut body = [0; 4];
             reader.read_exact(&mut body)?;
@@ -698,6 +799,7 @@ mod tests {
             .header(CONTENT_LENGTH, "0")
             .header(TRANSFER_ENCODING, "chunked")
             .header(EXPECT, "100-continue")
+            .header(PROXY_AUTHORIZATION, "test")
             .body(b"test".as_slice())
             .unwrap();
         let client = Client::new().with_global_timeout(TIMEOUT);
@@ -763,10 +865,10 @@ mod tests {
         let address = origin.local_addr()?;
         let uri = format!("http://Aladdin:open%20sesame@{address}/");
         let target_address = target.local_addr()?;
+        let cookie = "session=test";
         let credentials = [
             ("authorization", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="),
-            ("cookie", "session=test"),
-            ("proxy-authorization", "Basic cHJveHk6dGVzdA=="),
+            ("cookie", cookie),
         ];
         let server = thread::spawn(move || -> Result<()> {
             let mut read = accept(&origin)?;
@@ -788,11 +890,9 @@ mod tests {
             read.get_mut().write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
         });
         let mut request = request(&uri);
-        for (name, value) in &credentials[1..] {
-            request
-                .headers_mut()
-                .insert(*name, HeaderValue::from_static(value));
-        }
+        request
+            .headers_mut()
+            .insert(COOKIE, HeaderValue::from_static(cookie));
         let response = Client::new()
             .with_global_timeout(TIMEOUT)
             .with_redirection_limit(2)
