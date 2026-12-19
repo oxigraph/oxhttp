@@ -5,11 +5,13 @@
 pub(crate) mod body;
 mod decoder;
 mod encoder;
+mod hsts;
 mod pool;
 mod stream;
 
 use self::decoder::{decode_response, has_connection_token};
 use self::encoder::send_request;
+use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
 use self::stream::ConnectionReader;
 use crate::model::header::{InvalidHeaderValue, ACCEPT_ENCODING, LOCATION, RANGE, USER_AGENT};
@@ -110,7 +112,8 @@ use webpki_roots::TLS_SERVER_ROOTS;
 ///
 /// Requests on the same client share a connection pool.
 ///
-/// Missing: HSTS support and authentication.
+/// The client learns [HSTS](https://www.rfc-editor.org/rfc/rfc6797) policies from HTTPS responses
+/// and keeps them in memory for the lifetime of the client.
 ///
 /// ```
 /// use http::header::CONTENT_TYPE;
@@ -135,6 +138,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 #[derive(Default)]
 pub struct Client {
     pool: Pool,
+    hsts: Hsts,
     timeout: Option<Duration>,
     user_agent: Option<HeaderValue>,
     redirection_limit: usize,
@@ -180,6 +184,7 @@ impl Client {
         let mut body = Some(body);
         // Loops the number of allowed redirections + 1
         for _ in 0..(self.redirection_limit + 1) {
+            parts.uri = self.hsts.upgrade(parts.uri)?;
             let mut empty = std::io::empty();
             let request_body: &mut dyn BodySource = match &mut body {
                 Some(body) => body,
@@ -188,6 +193,7 @@ impl Client {
             let mut request = Request::from_parts(parts, request_body);
             let previous_method = request.method().clone();
             let response = self.single_request(&mut request)?;
+            self.hsts.learn(request.uri(), response.headers());
             let Some(location) = response.headers().get(LOCATION) else {
                 return Ok(response);
             };
