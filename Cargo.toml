@@ -14,9 +14,11 @@ edition = "2021"
 rust-version = "1.74"
 
 [dependencies]
+base64 = { version = ">=0.22, <0.24", optional = true }
 flate2 = { version = "1", optional = true }
 http = "1.5"
 httparse = "1.8"
+percent-encoding = { version = "2.3", optional = true }
 url = { version = "2.4", optional = true }
 native-tls = { version = "0.2.11", optional = true }
 rustls = { version = "0.23.27", optional = true, default-features = false, features = [
@@ -57,7 +59,7 @@ rustls-aws-lc-webpki = [
   "dep:rustls-pki-types",
   "dep:webpki-roots",
 ]
-client = ["dep:url"]
+client = ["dep:base64", "dep:percent-encoding", "dep:url"]
 server = []
 flate2 = ["dep:flate2"]
 

@@ -15,15 +15,6 @@ pub(super) fn send_request<W: Write>(
 }
 
 fn encode_request<W: Write>(request: &mut Request<impl BodySource>, mut writer: W) -> Result<W> {
-    if request
-        .uri()
-        .authority()
-        .is_some_and(|a| a.as_str().contains('@'))
-    {
-        return Err(invalid_input_error(
-            "Username and password are not allowed in HTTP URLs",
-        ));
-    }
     let host = request
         .uri()
         .host()
@@ -79,27 +70,6 @@ mod tests {
     use crate::model::{BodyFraming, HeaderMap, HeaderValue};
     use std::io::{empty, Cursor, Read};
     use std::str;
-
-    #[test]
-    fn user_password_not_allowed_in_request() {
-        let mut buffer = Vec::new();
-        assert!(encode_request(
-            &mut Request::builder()
-                .uri("http://foo@example.com/")
-                .body(empty())
-                .unwrap(),
-            &mut buffer
-        )
-        .is_err());
-        assert!(encode_request(
-            &mut Request::builder()
-                .uri("http://foo:bar@example.com/")
-                .body(empty())
-                .unwrap(),
-            &mut buffer
-        )
-        .is_err());
-    }
 
     #[test]
     fn encode_get_request() -> Result<()> {
