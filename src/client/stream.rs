@@ -94,19 +94,15 @@ impl ConnectionReader {
         }
     }
 
-    pub(super) fn is_idle_tcp_usable(&self) -> bool {
-        #[allow(unreachable_patterns)] // TLS is feature-gated.
-        let socket = match self {
-            Self::Tcp(reader) => reader.get_ref(),
-            // TLS sockets can have readable protocol records while idle.
-            _ => return true,
-        };
-        if socket.set_nonblocking(true).is_err() {
+    pub(super) fn is_idle_usable(&mut self) -> bool {
+        if self.tcp_stream().set_nonblocking(true).is_err() {
             return false;
         }
-        let result = socket.peek(&mut [0]);
-        socket.set_nonblocking(false).is_ok()
-            && matches!(result, Err(error) if error.kind() == ErrorKind::WouldBlock)
+        // The TLS reader processes closure alerts and other protocol records.
+        let idle = self
+            .fill_buf()
+            .is_err_and(|error| error.kind() == ErrorKind::WouldBlock);
+        self.tcp_stream().set_nonblocking(false).is_ok() && idle
     }
 
     pub(super) fn set_timeouts(&self, timeout: Option<Duration>) -> Result<()> {
