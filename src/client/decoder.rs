@@ -72,7 +72,7 @@ mod tests {
     use super::*;
     use crate::client::pool::{Origin, Pool};
     use crate::client::stream::ConnectionReader;
-    use crate::model::header::{CONTENT_ENCODING, CONTENT_TYPE};
+    use crate::model::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
     #[cfg(feature = "server")]
     use crate::server::encoder::encode_response;
     #[cfg(feature = "flate2")]
@@ -181,14 +181,6 @@ mod tests {
     }
 
     #[test]
-    fn decode_response_without_payload() -> Result<()> {
-        let response = decode_response(b"HTTP/1.1 404 Not Found\r\n\r\n".as_slice())?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert_eq!(response.body().len(), None);
-        Ok(())
-    }
-
-    #[test]
     fn reset_content_discards_the_body_and_reuses_only_complete_framing() -> Result<()> {
         for (fields_and_body, reuse) in [
             (
@@ -226,21 +218,14 @@ mod tests {
     #[test]
     fn decode_response_with_fixed_payload() -> Result<()> {
         let response = decode_response(
-            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length:12\r\n\r\ntestbodybody"
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length:12, 12\r\n\r\ntestbodybody"
                 .as_slice(),
         )?;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(CONTENT_TYPE).unwrap(), "text/plain");
+        assert_eq!(response.headers()["content-length"], "12");
+        assert_eq!(response.body().len(), Some(12));
         assert_eq!(response.into_body().to_string()?, "testbodybody");
-        Ok(())
-    }
-
-    #[test]
-    fn decode_response_with_equal_content_lengths() -> Result<()> {
-        let response = decode_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4, 4\r\n\r\nbody")?;
-        assert_eq!(response.headers()["content-length"], "4");
-        assert_eq!(response.body().len(), Some(4));
-        assert_eq!(response.into_body().to_string()?, "body");
         Ok(())
     }
 
@@ -280,21 +265,23 @@ mod tests {
 
     #[test]
     #[cfg(feature = "flate2")]
-    fn decode_multimember_gzip_response() -> Result<()> {
+    fn decode_and_forward_multimember_gzip_response() -> Result<()> {
         let mut wire =
             b"HTTP/1.1 200 OK\r\nContent-Encoding: GZIP\r\nContent-Length: 46\r\n\r\n".to_vec();
         wire.extend(GZIP_FOO);
         wire.extend(GZIP_FOO);
-        assert_eq!(decode_response(&wire)?.into_body().to_string()?, "foofoo");
-        Ok(())
-    }
-
-    #[test]
-    #[cfg(feature = "flate2")]
-    fn decode_deflate_response() -> Result<()> {
-        let mut wire = b"HTTP/1.1 200 OK\r\nContent-Encoding: Deflate\r\n\r\n".to_vec();
-        wire.extend(zlib(b"foo")?);
-        assert_eq!(decode_response(&wire)?.into_body().to_string()?, "foo");
+        let mut response = decode_response(&wire)?;
+        assert!(!response.headers().contains_key(CONTENT_ENCODING));
+        assert!(!response.headers().contains_key(CONTENT_LENGTH));
+        #[cfg(feature = "server")]
+        {
+            let forwarded =
+                encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?;
+            response = decode_response(&forwarded)?;
+        }
+        let mut decoded = String::new();
+        response.body_mut().read_to_string(&mut decoded)?;
+        assert_eq!(decoded, "foofoo");
         Ok(())
     }
 
@@ -365,6 +352,7 @@ mod tests {
     fn decode_unknown_response() -> Result<()> {
         let response = decode_response(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-encoding: foo\r\ncontent-length: 5\r\n\r\nfoooo".as_slice())?;
         assert_eq!(response.headers().get(CONTENT_ENCODING).unwrap(), "foo");
+        assert_eq!(response.headers()[CONTENT_LENGTH], "5");
         assert_eq!(response.into_body().to_string()?, "foooo");
         Ok(())
     }

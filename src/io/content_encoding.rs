@@ -1,5 +1,5 @@
 #[cfg(feature = "flate2")]
-use crate::model::header::CONTENT_ENCODING;
+use crate::model::header::{CONTENT_ENCODING, CONTENT_LENGTH};
 use crate::model::HeaderMap;
 #[cfg(feature = "flate2")]
 use crate::utils::invalid_data_error;
@@ -26,16 +26,24 @@ enum BodyKind<R> {
 }
 
 impl<R: Read> DecodedBody<R> {
-    pub(crate) fn new(reader: R, headers: Option<&HeaderMap>) -> Result<Self> {
+    pub(crate) fn new(reader: R, headers: Option<&mut HeaderMap>) -> Result<Self> {
         #[cfg(not(feature = "flate2"))]
         let _ = headers;
+        #[cfg(feature = "flate2")]
+        let pending = if let Some(headers) = headers {
+            let codings = ContentCoding::from_headers(headers)?;
+            if !codings.is_empty() {
+                headers.remove(CONTENT_ENCODING);
+                headers.remove(CONTENT_LENGTH);
+            }
+            codings
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             kind: Some(BodyKind::Plain(reader)),
             #[cfg(feature = "flate2")]
-            pending: headers
-                .map(ContentCoding::from_headers)
-                .transpose()?
-                .unwrap_or_default(),
+            pending,
         })
     }
 

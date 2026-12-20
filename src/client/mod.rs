@@ -130,6 +130,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 ///   the [AWS Libcrypto for Rust](https://github.com/aws/aws-lc-rs) and the host certificates.
 ///
 /// If the `flate2` feature is enabled, the client will automatically decode `gzip` and `deflate` content-encodings.
+/// Decoded responses omit the original `Content-Encoding` and `Content-Length` fields.
 /// Range requests use `Accept-Encoding: identity`, overriding any caller-supplied value.
 ///
 /// The client does not follow redirections by default. Use [`Client::with_redirection_limit`] to set a limit to the number of consecutive redirections the server should follow.
@@ -1014,7 +1015,7 @@ mod tests {
             for (method, response) in [
                 ("GET /fixed ", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none".as_slice()),
                 ("GET", b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\nX-Test: yes\r\n\r\n"),
-                ("HEAD", b"HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n"),
+                ("HEAD", b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 900\r\n\r\n"),
                 ("GET", b"HTTP/1.1 204 No Content\r\n\r\n"),
                 ("GET", b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nbye"),
             ] {
@@ -1040,12 +1041,15 @@ mod tests {
         *head.method_mut() = Method::HEAD;
         let third = client.request(head)?;
         assert_eq!(third.body().len(), Some(0));
+        assert_eq!(third.headers()[CONTENT_ENCODING], "gzip");
+        assert_eq!(third.headers()[CONTENT_LENGTH], "900");
         assert_eq!(
             client.request(request(&uri))?.status(),
             StatusCode::NO_CONTENT
         );
         let last = client.request(request(&uri))?;
         assert_eq!(last.status(), StatusCode::NOT_FOUND);
+        assert_eq!(last.body().len(), None);
         assert_eq!(last.into_body().to_string()?, "bye");
         server.join().unwrap()
     }
