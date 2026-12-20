@@ -26,15 +26,18 @@ pub(crate) fn encode_response<W: Write>(
         encode_header(&CONNECTION, &HeaderValue::from_static("close"), &mut writer)?;
     }
     let headers = response.headers_mut();
-    for name in [CONNECTION, CONTENT_LENGTH, TRAILER, TRANSFER_ENCODING] {
+    for name in [CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING] {
         headers.remove(name);
     }
-    encode_headers(headers, &mut writer)?;
+    encode_headers(
+        headers.iter().filter(|&(name, _)| *name != TRAILER),
+        &mut writer,
+    )?;
     if close_delimited {
         writer.write_all(b"\r\n")?;
         copy(response.body_mut(), &mut writer)?;
     } else if send_body {
-        let framing = encode_body_head(response.body(), &mut writer, true)?;
+        let framing = encode_body_head(response.body(), response.headers(), &mut writer, true)?;
         encode_body_content(response.body_mut(), &mut writer, framing)?;
     } else {
         let length = if skip_framing {

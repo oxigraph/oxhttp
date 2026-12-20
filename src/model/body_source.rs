@@ -20,6 +20,10 @@ pub enum BodyFraming<'a> {
     /// A body streamed using chunked transfer encoding.
     Chunked {
         /// The trailers to serialize after the last chunk, if any.
+        ///
+        /// Supply fields whose definitions permit trailers. Fields available before
+        /// the body is sent are announced automatically. Use the `Trailer` header
+        /// to declare extension fields that become available only at EOF.
         trailers: Option<&'a HeaderMap>,
     },
 }
