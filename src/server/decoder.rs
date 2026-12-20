@@ -4,12 +4,12 @@ use crate::io::decoder::{
 };
 use crate::model::header::HOST;
 use crate::model::uri::{Authority, Scheme};
-use crate::model::{Method, Request, Uri, Version};
+use crate::model::{HeaderValue, Method, Request, Uri, Version};
 use crate::utils::{invalid_data_error, unsupported_error};
 use httparse::ParserConfig;
 use std::io::{BufRead, BufReader, Result};
 use std::mem::MaybeUninit;
-use std::net::TcpStream;
+use std::net::{Ipv6Addr, TcpStream};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -61,16 +61,51 @@ pub(super) fn decode_request_headers(reader: &mut impl BufRead) -> Result<Reques
     if *uri_parts.scheme.get_or_insert(Scheme::HTTP) != Scheme::HTTP {
         return Err(invalid_data_error("The HTTP URL scheme must be 'http'"));
     }
-    if uri_parts.authority.is_none() {
-        let host = unique_header(request.headers(), &HOST)?
-            .ok_or_else(|| invalid_data_error("No host header in HTTP request"))?;
-        uri_parts.authority = Some(
-            Authority::try_from(host.as_bytes())
-                .map_err(|e| invalid_data_error(format!("Invalid host header value: {e}")))?,
-        );
+    if let Some(host) = unique_header(request.headers(), &HOST)? {
+        uri_parts.authority.get_or_insert(parse_host(host)?);
+    } else if request.version() == Version::HTTP_11 || uri_parts.authority.is_none() {
+        return Err(invalid_data_error("No host header in HTTP request"));
     }
     *request.uri_mut() = Uri::from_parts(uri_parts).map_err(invalid_data_error)?;
     Ok(request)
+}
+
+fn parse_host(value: &HeaderValue) -> Result<Authority> {
+    let authority = Authority::try_from(value.as_bytes())
+        .map_err(|e| invalid_data_error(format!("Invalid host header value: {e}")))?;
+    let host = authority.host();
+    // The full authority must be just the host and an optional port.
+    let valid_port = if let Some(suffix) = authority.as_str().strip_prefix(host) {
+        suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+    } else {
+        false
+    };
+    if host.is_empty() || !valid_port || !valid_host_name(host) {
+        return Err(invalid_data_error("Invalid host header value"));
+    }
+    Ok(authority)
+}
+
+fn valid_host_name(host: &str) -> bool {
+    let Some(literal) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    else {
+        return !host.contains(['[', ']']);
+    };
+    let Some(future) = literal.strip_prefix(['v', 'V']) else {
+        return literal.parse::<Ipv6Addr>().is_ok();
+    };
+    // Authority already checks the URI character set, but allows percent escapes in brackets.
+    future.split_once('.').is_some_and(|(version, address)| {
+        !version.is_empty()
+            && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !address.is_empty()
+            && !address.contains('%')
+    })
 }
 
 pub(super) fn decode_request_body(
@@ -110,13 +145,14 @@ mod tests {
 
     #[test]
     fn decode_request_target_origin_form() -> Result<()> {
-        let request = decode_request_headers(
-            &mut b"GET /where?q=now HTTP/1.1\nHost: www.example.org\n\n".as_slice(),
-        )?;
-        assert_eq!(
-            request.uri().to_string(),
-            "http://www.example.org/where?q=now"
-        );
+        for host in ["[2001:db8::1]:8080", "[v1.example]"] {
+            let wire = format!("GET /where?q=now HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let request = decode_request_headers(&mut wire.as_bytes())?;
+            assert_eq!(
+                request.uri().to_string(),
+                format!("http://{host}/where?q=now")
+            );
+        }
         Ok(())
     }
 
@@ -134,29 +170,25 @@ mod tests {
     }
 
     #[test]
-    fn decode_request_target_absolute_form_without_host() -> Result<()> {
-        let request = decode_request_headers(
-            &mut b"GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1\n\n".as_slice(),
-        )?;
-        assert_eq!(
-            request.uri().to_string(),
-            "http://www.example.org/pub/WWW/TheProject.html"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn decode_request_target_relative_form_without_host() {
-        assert!(decode_request_headers(
-            &mut b"GET /pub/WWW/TheProject.html HTTP/1.1\n\n".as_slice(),
-        )
-        .is_err());
+    fn decode_request_target_absolute_form_rejects_missing_or_invalid_host() {
+        for headers in [
+            "",
+            "Host: example.com\r\nHost: example.com\r\n",
+            "Host: example.com@example.com\r\n",
+            "Host: example.com:abc\r\n",
+            "Host: [invalid]\r\n",
+        ] {
+            let wire = format!("GET http://www.example.org/ HTTP/1.1\r\n{headers}\r\n");
+            let error = decode_request_headers(&mut wire.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{headers:?}");
+        }
     }
 
     #[test]
     fn decode_request_target_absolute_form_wrong_scheme() {
         assert!(decode_request_headers(
-            &mut b"GET https://www.example.org/pub/WWW/TheProject.html HTTP/1.1\n\n".as_slice(),
+            &mut b"GET https://www.example.org/pub/WWW/TheProject.html HTTP/1.1\nHost: www.example.org\n\n"
+                .as_slice(),
         )
         .is_err());
     }
