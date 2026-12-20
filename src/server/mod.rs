@@ -274,7 +274,7 @@ fn accept_request<B: BodySource>(
                     request_version,
                     skip_body,
                     true,
-                )
+                );
             }
         };
         let pending_continue = if expect_continue && request_version == Version::HTTP_11 {
@@ -351,8 +351,9 @@ fn write_response(
 fn build_error(error: Error) -> Response<Cursor<Vec<u8>>> {
     build_text_response(
         match error.kind() {
-            ErrorKind::TimedOut => StatusCode::REQUEST_TIMEOUT,
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => StatusCode::REQUEST_TIMEOUT,
             ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
+            ErrorKind::Unsupported => StatusCode::NOT_IMPLEMENTED,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         },
         error.to_string(),
@@ -555,7 +556,7 @@ mod tests {
         let requests = b"\
 GET / HTTP/1.1\r\nHost: localhost\r\n\r\n\
 POST /fixed HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd\
-POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
+POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: , chunked,\r\nTransfer-Encoding: ,\r\n\r\n\
 2\r\nab\r\n2\r\ncd\r\n0\r\nX-Trailer: yes\r\n\r\n\
 GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let responses = serve_test_requests(requests, |request| {
@@ -853,6 +854,22 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     }
 
     #[test]
+    fn test_request_header_read_timeout() -> Result<()> {
+        let (mut client, stream) = tcp_pair()?;
+        client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")?;
+        accept_request(
+            stream,
+            &|_| -> Response<std::io::Empty> { panic!("Incomplete request reached the handler") },
+            Some(Duration::from_millis(50)),
+            None,
+        )?;
+        let mut response = String::new();
+        client.read_to_string(&mut response)?;
+        assert!(response.starts_with("HTTP/1.1 408 Request Timeout\r\nconnection: close\r\n"));
+        Ok(())
+    }
+
+    #[test]
     fn test_invalid_handler_status_gets_a_final_response() -> Result<()> {
         for status in [103, 600] {
             let response =
@@ -958,12 +975,40 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     }
 
     #[test]
-    fn test_reject_http_10_request_with_transfer_encoding() -> Result<()> {
-        let response = serve_test_requests(
-            b"POST / HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
-            |_| -> Response<std::io::Empty> { panic!("Invalid request reached the handler") },
-        )?;
-        assert!(response.starts_with("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n"));
+    fn test_request_transfer_coding_errors() -> Result<()> {
+        for (version, fields, status) in [
+            (
+                "HTTP/1.1",
+                "custom; option=\"a,b\"\r\nTransfer-Encoding: ChUnKeD",
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            ("HTTP/1.1", "gzip", StatusCode::BAD_REQUEST),
+            (
+                "HTTP/1.1",
+                "chunked, gzip, chunked",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "HTTP/1.1",
+                "custom; option, chunked",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "HTTP/1.1",
+                "gzip, chunked\r\nContent-Length: 0",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("HTTP/1.0", "chunked", StatusCode::BAD_REQUEST),
+        ] {
+            let request = format!(
+                "POST / {version}\r\nHost: localhost\r\nTransfer-Encoding: {fields}\r\n\r\n"
+            );
+            let response =
+                serve_test_requests(request.as_bytes(), |_| -> Response<std::io::Empty> {
+                    panic!("Invalid transfer encoding reached the handler")
+                })?;
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}\r\nconnection: close\r\n")));
+        }
         Ok(())
     }
 
