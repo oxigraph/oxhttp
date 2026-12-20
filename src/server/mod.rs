@@ -65,6 +65,7 @@ impl Server {
     ///
     /// The request extensions contain a [`ConnectionWatch`].
     /// The server reads each response body on the same thread that calls the handler.
+    /// The handler must return a final status code in the range 200 through 599.
     #[inline]
     pub fn new<B: BodySource>(
         on_request: impl Fn(Request<ReceivedRequestBody>) -> Response<B> + Send + Sync + 'static,
@@ -288,9 +289,17 @@ fn accept_request<B: BodySource>(
             .extensions_mut()
             .insert(ConnectionWatch(Arc::downgrade(&writer)));
         let response = on_request(request);
+        let status = response.status().as_u16();
+        let response = (200..600).contains(&status).then_some(response);
         if let Some(pending) = pending_continue {
             pending.before_response(&writer)?;
         }
+        let Some(response) = response else {
+            let mut response = Response::new(std::io::empty());
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            write_response(&writer, response, server, request_version, skip_body, true)?;
+            return writer.shutdown(Shutdown::Write);
+        };
         let next_reader = returned_reader
             .filter(|_| {
                 response.version() != Version::HTTP_10
@@ -803,6 +812,24 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
             ["GET / HTTP/1.1\nhost: localhost:9999\nfoo\n\n"],
             ["HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-type: text/plain; charset=utf-8\r\nserver: OxHTTP/1.0\r\ncontent-length: 19\r\n\r\ninvalid header name"],
         )
+    }
+
+    #[test]
+    fn test_invalid_handler_status_gets_a_final_response() -> Result<()> {
+        for status in [103, 600] {
+            let response =
+                serve_test_requests(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", move |_| {
+                    Response::builder()
+                        .status(status)
+                        .body(b"handler body".as_slice())
+                        .unwrap()
+                })?;
+            assert_eq!(
+                response,
+                "HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\ncontent-length: 0\r\n\r\n"
+            );
+        }
+        Ok(())
     }
 
     #[test]
