@@ -1,4 +1,4 @@
-use crate::model::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+use crate::model::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
 use crate::model::{HeaderMap, HeaderName, HeaderValue, Version};
 use crate::utils::invalid_data_error;
 use httparse::Header;
@@ -144,6 +144,22 @@ pub(crate) fn unique_header<'a>(
         return Err(invalid_data_error(format!("{name} must be set only once")));
     }
     Ok(value)
+}
+
+pub(crate) fn has_connection_token(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .any(|mut option| {
+            while let [b' ' | b'\t', rest @ ..] = option {
+                option = rest;
+            }
+            while let [rest @ .., b' ' | b'\t'] = option {
+                option = rest;
+            }
+            !option.is_empty() && option.eq_ignore_ascii_case(token.as_bytes())
+        })
 }
 
 /// Tracks chunk framing as bytes arrive from a caller-supplied reader.
