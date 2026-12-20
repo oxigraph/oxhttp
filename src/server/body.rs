@@ -244,7 +244,6 @@ impl Read for BodyReader {
     }
 }
 
-
 /// Shared by the request body and the connection until the final response starts.
 #[derive(Clone, Default)]
 pub(super) struct PendingContinue(Arc<OnceLock<Result<()>>>);
