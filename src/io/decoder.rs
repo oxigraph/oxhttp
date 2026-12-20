@@ -147,18 +147,27 @@ pub(crate) fn unique_header<'a>(
 }
 
 pub(crate) fn has_connection_token(headers: &HeaderMap, token: &str) -> bool {
+    comma_separated_header_values(headers, &CONNECTION)
+        .any(|option| option.eq_ignore_ascii_case(token.as_bytes()))
+}
+
+/// Splits header values on commas without interpreting quoted strings.
+pub(crate) fn comma_separated_header_values<'a>(
+    headers: &'a HeaderMap,
+    name: &HeaderName,
+) -> impl Iterator<Item = &'a [u8]> {
     headers
-        .get_all(CONNECTION)
-        .iter()
+        .get_all(name)
+        .into_iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .any(|mut option| {
-            while let [b' ' | b'\t', rest @ ..] = option {
-                option = rest;
+        .filter_map(|mut member| {
+            while let [b' ' | b'\t', rest @ ..] = member {
+                member = rest;
             }
-            while let [rest @ .., b' ' | b'\t'] = option {
-                option = rest;
+            while let [rest @ .., b' ' | b'\t'] = member {
+                member = rest;
             }
-            !option.is_empty() && option.eq_ignore_ascii_case(token.as_bytes())
+            (!member.is_empty()).then_some(member)
         })
 }
 

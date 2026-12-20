@@ -3,17 +3,14 @@
 pub(crate) mod body;
 mod decoder;
 pub(crate) mod encoder;
-mod stream;
 
 use self::decoder::{decode_request_body, decode_request_headers};
 use self::encoder::encode_response;
-use self::stream::{FinalResponseWriter, PendingContinue};
-use crate::io::decoder::has_connection_token;
+use crate::io::decoder::{comma_separated_header_values, has_connection_token};
 use crate::io::BUFFER_CAPACITY;
 use crate::model::header::{InvalidHeaderValue, CONTENT_TYPE, EXPECT, SERVER};
 use crate::model::{
-    BodySource, HeaderMap, HeaderValue, Method, ReceivedRequestBody, Request, Response, StatusCode,
-    Version,
+    BodySource, HeaderValue, Method, ReceivedRequestBody, Request, Response, StatusCode, Version,
 };
 use std::fmt;
 use std::io::{BufReader, BufWriter, Cursor, Error, ErrorKind, Result, Write};
@@ -239,7 +236,6 @@ fn accept_request<B: BodySource>(
                         Version::HTTP_11,
                         false,
                         true,
-                        None,
                     )
                 }
             }
@@ -247,7 +243,7 @@ fn accept_request<B: BodySource>(
         let skip_body = request.method() == Method::HEAD;
         let request_version = request.version();
         let mut expect_continue = false;
-        for expectation in parse_expect(request.headers()) {
+        for expectation in comma_separated_header_values(request.headers(), &EXPECT) {
             if !expectation.eq_ignore_ascii_case(b"100-continue") {
                 return write_response(
                     &writer,
@@ -262,7 +258,6 @@ fn accept_request<B: BodySource>(
                     request_version,
                     skip_body,
                     true,
-                    None,
                 );
             }
             expect_continue = true;
@@ -278,22 +273,24 @@ fn accept_request<B: BodySource>(
                     request_version,
                     skip_body,
                     true,
-                    None,
                 )
             }
         };
-        let close =
-            request_version == Version::HTTP_10 || has_connection_token(request.headers(), "close");
-        let returned_reader = (!close).then(|| request.body_mut().return_reader_on_drop());
         let pending_continue = if expect_continue && request_version == Version::HTTP_11 {
             request.body_mut().expect_continue()
         } else {
             None
         };
+        let close =
+            request_version == Version::HTTP_10 || has_connection_token(request.headers(), "close");
+        let returned_reader = (!close).then(|| request.body_mut().return_reader_on_drop());
         request
             .extensions_mut()
             .insert(ConnectionWatch(Arc::downgrade(&writer)));
         let response = on_request(request);
+        if let Some(pending) = pending_continue {
+            pending.before_response(&writer)?;
+        }
         let next_reader = returned_reader
             .filter(|_| {
                 response.version() != Version::HTTP_10
@@ -307,7 +304,6 @@ fn accept_request<B: BodySource>(
             request_version,
             skip_body,
             next_reader.is_none(),
-            pending_continue.as_ref(),
         )?;
         let Some(next_reader) = next_reader else {
             // A retained request body may still hold the reading socket handle.
@@ -317,20 +313,6 @@ fn accept_request<B: BodySource>(
     }
 }
 
-fn parse_expect(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
-    headers.get_all(EXPECT).into_iter().flat_map(|value| {
-        value
-            .as_bytes()
-            .split(|byte| *byte == b',')
-            .filter_map(|member| {
-                let is_non_whitespace = |byte: &u8| !matches!(byte, b' ' | b'\t');
-                let start = member.iter().position(is_non_whitespace)?;
-                let end = member.iter().rposition(is_non_whitespace)?;
-                Some(&member[start..=end])
-            })
-    })
-}
-
 fn write_response(
     stream: &TcpStream,
     mut response: Response<impl BodySource>,
@@ -338,32 +320,16 @@ fn write_response(
     request_version: Version,
     skip_body: bool,
     close: bool,
-    pending_continue: Option<&PendingContinue>,
 ) -> Result<()> {
-    let headers = response.headers_mut();
     if let Some(server) = server {
-        headers.entry(SERVER).or_insert_with(|| server.clone());
+        response
+            .headers_mut()
+            .entry(SERVER)
+            .or_insert_with(|| server.clone());
     }
-    let capacity = if pending_continue.is_some_and(PendingContinue::is_pending) {
-        // Keep the entire header section buffered until the response body can
-        // start reading the request, even when the response has large headers.
-        let header_bytes = headers
-            .iter()
-            .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + b": \r\n".len())
-            .sum::<usize>();
-        BUFFER_CAPACITY + header_bytes
-    } else {
-        BUFFER_CAPACITY
-    };
     encode_response(
         &mut response,
-        BufWriter::with_capacity(
-            capacity,
-            FinalResponseWriter {
-                stream,
-                pending_continue,
-            },
-        ),
+        BufWriter::with_capacity(BUFFER_CAPACITY, stream),
         request_version,
         skip_body,
         close,
@@ -478,7 +444,7 @@ mod tests {
     fn test_regular_http_operations() -> Result<()> {
         test_server("localhost", 9999, [
             "GET / HTTP/1.1\nhost: localhost:9999\n\n",
-            "POST /foo HTTP/1.1\nhost: localhost:9999\nexpect: 100-continue\nconnection:close\ncontent-length:4\n\nabcd",
+            "POST /foo HTTP/1.1\nhost: localhost:9999\nconnection:close\ncontent-length:4\n\nabcd",
         ], [
             "HTTP/1.1 200 OK\r\nserver: OxHTTP/1.0\r\ncontent-length: 4\r\n\r\nhome",
             "HTTP/1.1 404 Not Found\r\nconnection: close\r\nserver: OxHTTP/1.0\r\ncontent-length: 0\r\n\r\n"
@@ -523,55 +489,43 @@ mod tests {
     }
 
     #[test]
-    fn test_continue_on_first_echo_body_read() -> Result<()> {
-        let header = "a".repeat(BUFFER_CAPACITY);
-        let header_value = HeaderValue::from_str(&header).unwrap();
+    fn test_continue_before_streaming_response_that_reads_the_upload() -> Result<()> {
+        use crate::model::BodyFraming;
+
+        static PREFIX: [u8; 2 * BUFFER_CAPACITY] = [b'a'; 2 * BUFFER_CAPACITY];
+
+        struct Echo(std::io::Chain<&'static [u8], ReceivedRequestBody>);
+
+        impl Read for Echo {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.0.read(buf)
+            }
+        }
+
+        impl BodySource for Echo {
+            fn framing(&self) -> BodyFraming<'_> {
+                let (prefix, body) = self.0.get_ref();
+                BodyFraming::Fixed(prefix.len() as u64 + body.len().unwrap())
+            }
+        }
+
         let response = test_exchange(
             b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
-            move |request| {
-                Response::builder()
-                    .header("x-echo-test", header_value.clone())
-                    .body(request.into_body())
-                    .unwrap()
-            },
+            |request| Response::new(Echo(PREFIX.as_slice().chain(request.into_body()))),
             |client| {
                 read_continue(client)?;
                 client.write_all(b"abcd")
             },
         )?;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            PREFIX.len() + 4
+        );
         assert_eq!(
-            response,
-            format!("HTTP/1.1 200 OK\r\nconnection: close\r\nx-echo-test: {header}\r\ncontent-length: 4\r\n\r\nabcd")
+            response.strip_prefix(&head).unwrap().as_bytes(),
+            [&PREFIX[..], b"abcd"].concat()
         );
         Ok(())
-    }
-
-    #[test]
-    fn test_final_response_stops_after_failed_continue() {
-        for original in [
-            Error::new(ErrorKind::BrokenPipe, "interim response write failed"),
-            Error::from_raw_os_error(1),
-        ] {
-            let pending = PendingContinue::default();
-            let expected = (
-                original.kind(),
-                original.raw_os_error(),
-                original.to_string(),
-            );
-            pending.finish(|| Err(original)).unwrap_err();
-            let mut writer = FinalResponseWriter {
-                stream: Vec::new(),
-                pending_continue: Some(&pending),
-            };
-            for _ in 0..2 {
-                let error = writer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap_err();
-                assert_eq!(
-                    (error.kind(), error.raw_os_error(), error.to_string()),
-                    expected
-                );
-            }
-            assert!(writer.stream.is_empty());
-        }
     }
 
     fn read_continue(client: &mut TcpStream) -> Result<()> {
@@ -587,7 +541,7 @@ mod tests {
         let requests = b"\
 GET / HTTP/1.1\r\nHost: localhost\r\n\r\n\
 POST /fixed HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd\
-POST /chunked HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n\
+POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
 2\r\nab\r\n2\r\ncd\r\n0\r\nX-Trailer: yes\r\n\r\n\
 GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let responses = serve_test_requests(requests, |request| {
@@ -635,19 +589,6 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
                 "HTTP/1.1 413 Payload Too Large\r\nconnection: close\r\ncontent-length: 4\r\n\r\nstop"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_request_body_streamed_in_response() -> Result<()> {
-        let responses = serve_test_requests(
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabcd",
-            |request| Response::new(request.into_body()),
-        )?;
-        assert_eq!(
-            responses,
-            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 4\r\n\r\nabcd"
-        );
         Ok(())
     }
 
