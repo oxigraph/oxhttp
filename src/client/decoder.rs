@@ -253,7 +253,7 @@ mod tests {
         let mut response = decode_response(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello")?;
         response.body_mut().read_exact(&mut [0; 2])?;
 
-        let encoded = encode_response(&mut response, Vec::new(), Version::HTTP_11, false)?;
+        let encoded = encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?;
         assert_eq!(encoded, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nllo");
         Ok(())
     }
@@ -265,7 +265,7 @@ mod tests {
         let mut response = decode_response(encoded)?;
 
         assert_eq!(
-            encode_response(&mut response, Vec::new(), Version::HTTP_11, false)?,
+            encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?,
             encoded
         );
         Ok(())
