@@ -8,8 +8,9 @@ mod stream;
 use self::decoder::{decode_request_body, decode_request_headers};
 use self::encoder::encode_response;
 use self::stream::{FinalResponseWriter, PendingContinue};
+use crate::io::decoder::has_connection_token;
 use crate::io::BUFFER_CAPACITY;
-use crate::model::header::{InvalidHeaderValue, CONNECTION, CONTENT_TYPE, EXPECT, SERVER};
+use crate::model::header::{InvalidHeaderValue, CONTENT_TYPE, EXPECT, SERVER};
 use crate::model::{
     BodySource, HeaderMap, HeaderValue, Method, ReceivedRequestBody, Request, Response, StatusCode,
     Version,
@@ -281,11 +282,8 @@ fn accept_request<B: BodySource>(
                 )
             }
         };
-        let close = request_version == Version::HTTP_10
-            || request
-                .headers()
-                .get(CONNECTION)
-                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"close"));
+        let close =
+            request_version == Version::HTTP_10 || has_connection_token(request.headers(), "close");
         let returned_reader = (!close).then(|| request.body_mut().return_reader_on_drop());
         let pending_continue = if expect_continue && request_version == Version::HTTP_11 {
             request.body_mut().expect_continue()
@@ -297,7 +295,10 @@ fn accept_request<B: BodySource>(
             .insert(ConnectionWatch(Arc::downgrade(&writer)));
         let response = on_request(request);
         let next_reader = returned_reader
-            .filter(|_| response.version() != Version::HTTP_10)
+            .filter(|_| {
+                response.version() != Version::HTTP_10
+                    && !has_connection_token(response.headers(), "close")
+            })
             .and_then(|reader| reader.try_recv().ok()?.into_drained_reader());
         write_response(
             &writer,
@@ -451,6 +452,7 @@ impl Drop for ConnectionPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::header::CONNECTION;
     use std::cell::Cell;
     use std::io::Read;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -909,29 +911,39 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     }
 
     #[test]
-    fn test_server_sends_handler_headers_and_manages_response_framing() -> Result<()> {
+    fn test_connection_close_preserves_response_headers_and_framing() -> Result<()> {
         use crate::model::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 
-        let response = serve_test_requests(
-            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            |_| {
+        for (request_connection, response_connection) in [
+            (
+                "Connection: keep-alive\r\nConnection: keep-alive, \tClOsE\r\n",
+                "keep-alive",
+            ),
+            ("", "keep-alive, \tClOsE \t"),
+        ] {
+            let requests = format!(
+                "GET /first HTTP/1.1\r\nHost: localhost\r\n{request_connection}\r\n\
+                 GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            let response = serve_test_requests(requests.as_bytes(), move |request| {
+                assert_eq!(request.uri().path(), "/first");
                 Response::builder()
                     .header("accept-encoding", "gzip")
                     .header("date", "Sun, 06 Nov 1994 08:49:37 GMT")
-                    .header(CONNECTION, "keep-alive")
+                    .header(CONNECTION, response_connection)
                     .header(CONTENT_LENGTH, "0")
                     .header(TRANSFER_ENCODING, "chunked")
                     .body(b"test".as_slice())
                     .unwrap()
-            },
-        )?;
-        assert_eq!(
-            response,
-            concat!(
-                "HTTP/1.1 200 OK\r\nconnection: close\r\naccept-encoding: gzip\r\n",
-                "date: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 4\r\n\r\ntest"
-            )
-        );
+            })?;
+            assert_eq!(
+                response,
+                concat!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\naccept-encoding: gzip\r\n",
+                    "date: Sun, 06 Nov 1994 08:49:37 GMT\r\ncontent-length: 4\r\n\r\ntest"
+                )
+            );
+        }
         Ok(())
     }
 

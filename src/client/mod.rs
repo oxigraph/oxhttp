@@ -21,12 +21,13 @@ mod rustls_reader;
 mod stream;
 mod upload;
 
-use self::decoder::{decode_response, has_connection_token};
+use self::decoder::decode_response;
 use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
 use self::redirect::RedirectBody;
 use self::stream::ConnectionReader;
 use self::upload::send_request;
+use crate::io::decoder::has_connection_token;
 use crate::model::header::{
     InvalidHeaderValue, ACCEPT_CHARSET, ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_REQUEST_HEADERS, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LANGUAGE,

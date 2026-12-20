@@ -1,10 +1,10 @@
 use super::body::ReceivedResponseBody;
 use super::pool::Lease;
 use crate::io::decoder::{
-    decode_headers, read_header_bytes_into, validate_transfer_encoding, DEFAULT_SIZE,
+    decode_headers, has_connection_token, read_header_bytes_into, validate_transfer_encoding,
+    DEFAULT_SIZE,
 };
-use crate::model::header::CONNECTION;
-use crate::model::{HeaderMap, Method, Response, StatusCode, Version};
+use crate::model::{Method, Response, StatusCode, Version};
 use crate::utils::{invalid_data_error, unsupported_error};
 use httparse::ParserConfig;
 use std::io::{BufRead, Result};
@@ -70,16 +70,6 @@ pub(super) fn decode_response(
             || has_connection_token(&parts.headers, "keep-alive"));
     let body = ReceivedResponseBody::new(&mut parts.headers, lease, bodyless, reusable)?;
     Ok(Response::from_parts(parts, body))
-}
-
-pub(super) fn has_connection_token(headers: &HeaderMap, token: &str) -> bool {
-    headers.get_all(CONNECTION).iter().any(|value| {
-        value.as_bytes().split(|byte| *byte == b',').any(|value| {
-            let start = value.iter().position(|byte| !matches!(byte, b' ' | b'\t'));
-            let end = value.iter().rposition(|byte| !matches!(byte, b' ' | b'\t'));
-            matches!((start, end), (Some(start), Some(end)) if value[start..=end].eq_ignore_ascii_case(token.as_bytes()))
-        })
-    })
 }
 
 #[cfg(test)]
