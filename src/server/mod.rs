@@ -8,7 +8,7 @@ use self::decoder::{decode_request_body, decode_request_headers};
 use self::encoder::encode_response;
 use crate::io::decoder::{comma_separated_header_values, has_connection_token};
 use crate::io::BUFFER_CAPACITY;
-use crate::model::header::{InvalidHeaderValue, CONTENT_TYPE, EXPECT, SERVER};
+use crate::model::header::{InvalidHeaderValue, CONTENT_TYPE, DATE, EXPECT, SERVER};
 use crate::model::{
     BodySource, HeaderValue, Method, ReceivedRequestBody, Request, Response, StatusCode, Version,
 };
@@ -17,7 +17,7 @@ use std::io::{BufReader, BufWriter, Cursor, Error, ErrorKind, Result, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// An HTTP server.
 ///
@@ -330,11 +330,13 @@ fn write_response(
     skip_body: bool,
     close: bool,
 ) -> Result<()> {
+    let headers = response.headers_mut();
+    headers.entry(DATE).or_insert_with(|| {
+        HeaderValue::try_from(httpdate::fmt_http_date(SystemTime::now()))
+            .expect("an HTTP date is a valid header value")
+    });
     if let Some(server) = server {
-        response
-            .headers_mut()
-            .entry(SERVER)
-            .or_insert_with(|| server.clone());
+        headers.entry(SERVER).or_insert_with(|| server.clone());
     }
     encode_response(
         &mut response,
@@ -487,7 +489,7 @@ mod tests {
                 },
             )?;
             assert_eq!(
-                response,
+                without_date_headers(&response),
                 format!(
                     "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {len}\r\n\r\n{body}"
                 ),
@@ -531,7 +533,10 @@ mod tests {
             PREFIX.len() + 4
         );
         assert_eq!(
-            response.strip_prefix(&head).unwrap().as_bytes(),
+            without_date_headers(&response)
+                .strip_prefix(&head)
+                .unwrap()
+                .as_bytes(),
             [&PREFIX[..], b"abcd"].concat()
         );
         Ok(())
@@ -663,7 +668,7 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let mut responses = String::new();
         client.read_to_string(&mut responses)?;
         assert_eq!(
-            responses,
+            without_date_headers(&responses),
             "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok"
         );
         assert_eq!(body.to_string()?, "abcd");
@@ -778,7 +783,8 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         requests: &[u8],
         on_request: impl Fn(Request<ReceivedRequestBody>) -> Response<B> + Send + Sync + 'static,
     ) -> Result<String> {
-        test_exchange(requests, on_request, |_| Ok(()))
+        let response = test_exchange(requests, on_request, |_| Ok(()))?;
+        Ok(without_date_headers(&response))
     }
 
     fn test_exchange<B: BodySource>(
@@ -803,6 +809,38 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let client = TcpStream::connect(listener.local_addr()?)?;
         client.set_read_timeout(Some(Duration::from_secs(2)))?;
         Ok((client, listener.accept()?.0))
+    }
+
+    fn without_date_headers(response: &str) -> String {
+        response
+            .split_inclusive("\r\n")
+            .filter(|line| !line.starts_with("date: "))
+            .collect()
+    }
+
+    #[test]
+    fn test_server_generates_date_for_server_errors() -> Result<()> {
+        let before = SystemTime::now() - Duration::from_secs(1);
+        let response = test_exchange(
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            |_| {
+                let mut response = Response::new(std::io::empty());
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                response
+            },
+            |_| Ok(()),
+        )?;
+        assert!(response.starts_with("HTTP/1.1 500 Internal Server Error\r\n"));
+        let (headers, _) = response.split_once("\r\n\r\n").unwrap();
+        let mut dates = headers
+            .lines()
+            .filter_map(|line| line.strip_prefix("date: "));
+        let value = dates.next().unwrap();
+        assert_eq!(dates.next(), None);
+        let time = httpdate::parse_http_date(value).unwrap();
+        assert_eq!(httpdate::fmt_http_date(time), value);
+        assert!((before..=SystemTime::now()).contains(&time));
+        Ok(())
     }
 
     #[test]
@@ -893,17 +931,21 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
                 "GET /first HTTP/1.1\r\nHost: localhost\r\n{request_connection}\r\n\
                  GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
             );
-            let response = serve_test_requests(requests.as_bytes(), move |request| {
-                assert_eq!(request.uri().path(), "/first");
-                Response::builder()
-                    .header("accept-encoding", "gzip")
-                    .header("date", "Sun, 06 Nov 1994 08:49:37 GMT")
-                    .header(CONNECTION, response_connection)
-                    .header(CONTENT_LENGTH, "0")
-                    .header(TRANSFER_ENCODING, "chunked")
-                    .body(b"test".as_slice())
-                    .unwrap()
-            })?;
+            let response = test_exchange(
+                requests.as_bytes(),
+                move |request| {
+                    assert_eq!(request.uri().path(), "/first");
+                    Response::builder()
+                        .header("accept-encoding", "gzip")
+                        .header("date", "Sun, 06 Nov 1994 08:49:37 GMT")
+                        .header(CONNECTION, response_connection)
+                        .header(CONTENT_LENGTH, "0")
+                        .header(TRANSFER_ENCODING, "chunked")
+                        .body(b"test".as_slice())
+                        .unwrap()
+                },
+                |_| Ok(()),
+            )?;
             assert_eq!(
                 response,
                 concat!(
@@ -1030,16 +1072,25 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let mut stream = TcpStream::connect((request_host, server_port))?;
         for (request, response) in requests.into_iter().zip(responses) {
             stream.write_all(request.as_bytes())?;
-            let mut output = vec![b'\0'; response.len()];
-            stream.read_exact(&mut output)?;
-            assert_eq!(String::from_utf8(output).unwrap(), response);
+            assert_response_with_date(&mut stream, response)?;
         }
+        Ok(())
+    }
+
+    fn assert_response_with_date(stream: &mut TcpStream, expected: &str) -> Result<()> {
+        const DATE_LINE_LEN: usize = b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n".len();
+        let mut output = vec![0; expected.len() + DATE_LINE_LEN];
+        stream.read_exact(&mut output)?;
+        assert_eq!(
+            without_date_headers(std::str::from_utf8(&output).unwrap()),
+            expected
+        );
         Ok(())
     }
 
     #[test]
     fn test_connection_limit_is_shared_across_listeners() -> Result<()> {
-        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        const RESPONSE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
         let server_port = 9996;
         let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let timeout = Duration::from_secs(5);
@@ -1053,14 +1104,12 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let mut first = TcpStream::connect((Ipv4Addr::LOCALHOST, server_port))?;
         first.set_read_timeout(Some(timeout))?;
         first.write_all(request)?;
-        let mut output = [0; RESPONSE.len()];
-        first.read_exact(&mut output)?;
-        assert_eq!(output, RESPONSE);
+        assert_response_with_date(&mut first, RESPONSE)?;
 
         let mut waiting = TcpStream::connect((Ipv6Addr::LOCALHOST, server_port))?;
         waiting.write_all(request)?;
         waiting.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let error = waiting.read(&mut output[..1]).unwrap_err();
+        let error = waiting.read(&mut [0]).unwrap_err();
         assert!(matches!(
             error.kind(),
             ErrorKind::TimedOut | ErrorKind::WouldBlock
@@ -1068,8 +1117,7 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
         drop(first);
         waiting.set_read_timeout(Some(timeout))?;
-        waiting.read_exact(&mut output)?;
-        assert_eq!(output, RESPONSE);
+        assert_response_with_date(&mut waiting, RESPONSE)?;
         Ok(())
     }
 }
