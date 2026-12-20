@@ -21,6 +21,20 @@ impl RustlsReader {
     pub(super) fn get_ref(&self) -> &TcpStream {
         self.stream.get_ref()
     }
+
+    pub(super) fn shutdown(&mut self) -> Result<()> {
+        let rustls::StreamOwned { conn, sock } = &mut self.stream;
+        if conn.is_handshaking() {
+            return Ok(());
+        }
+        conn.send_close_notify();
+        while conn.wants_write() {
+            if conn.write_tls(sock)? == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Read for RustlsReader {
