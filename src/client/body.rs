@@ -1,7 +1,7 @@
 use super::pool::Lease;
 use crate::io::content_encoding::DecodedBody;
 use crate::io::decoder::{read_fixed_body, transfer_framing, ChunkedDecoder, TransferFraming};
-use crate::model::{BodyFraming, BodySource, HeaderMap};
+use crate::model::{BodyFraming, BodySource, HeaderMap, Method, StatusCode};
 use std::fmt;
 use std::io::{BufRead, Read, Result};
 
@@ -14,18 +14,21 @@ pub struct ReceivedResponseBody {
 
 impl ReceivedResponseBody {
     pub(super) fn new(
-        headers: &mut HeaderMap,
+        parts: &mut http::response::Parts,
         lease: Lease,
-        bodyless: bool,
+        method: &Method,
         reusable: bool,
     ) -> Result<Self> {
+        let bodyless = *method == Method::HEAD
+            || matches!(
+                parts.status,
+                StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+            );
+        let discard = parts.status == StatusCode::RESET_CONTENT;
         let framing = if bodyless {
-            Framing::Fixed {
-                total: 0,
-                remaining: 0,
-            }
+            Framing::EMPTY
         } else {
-            match transfer_framing(headers)? {
+            match transfer_framing(&mut parts.headers)? {
                 Some(TransferFraming::Fixed(total)) => Framing::Fixed {
                     total,
                     remaining: total,
@@ -39,11 +42,16 @@ impl ReceivedResponseBody {
             framing,
             reusable,
         };
-        if reader.len() == Some(0) {
+        if discard {
+            // Fetch exposes no content for a 205, but connection reuse still
+            // depends on reaching the HTTP/1.1 message boundary.
+            reader.discard();
+            reader.framing = Framing::EMPTY;
+        } else if reader.len() == Some(0) {
             reader.lease.finish(reusable);
         }
         Ok(Self {
-            body: DecodedBody::new(reader, (!bodyless).then_some(&*headers))?,
+            body: DecodedBody::new(reader, (!bodyless && !discard).then_some(&parts.headers))?,
         })
     }
 
@@ -129,6 +137,13 @@ enum Framing {
     UntilClose,
 }
 
+impl Framing {
+    const EMPTY: Self = Self::Fixed {
+        total: 0,
+        remaining: 0,
+    };
+}
+
 impl BodyReader {
     fn len(&self) -> Option<u64> {
         match self.framing {
@@ -201,15 +216,16 @@ impl Read for BodyReader {
     }
 }
 
-impl Drop for BodyReader {
-    fn drop(&mut self) {
+impl BodyReader {
+    fn discard(&mut self) {
         if !self.reusable {
+            self.lease.finish(false);
             return;
         }
         let Some(reader) = self.lease.reader_mut() else {
             return;
         };
-        // Drain only buffered bytes. In particular, never wait on a dropped body.
+        // Discarding a body must not block on the connection.
         let mut buffered = reader.buffer();
         let drained = match &mut self.framing {
             Framing::Fixed { remaining, .. } => *remaining == buffered.len() as u64,
@@ -227,8 +243,14 @@ impl Drop for BodyReader {
         };
         if drained {
             reader.consume(reader.buffer().len());
-            self.lease.finish(true);
         }
+        self.lease.finish(drained);
+    }
+}
+
+impl Drop for BodyReader {
+    fn drop(&mut self) {
+        self.discard();
     }
 }
 
