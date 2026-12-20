@@ -59,16 +59,11 @@ pub(super) fn decode_response(
     method: &Method,
     keep_alive: bool,
 ) -> Result<Response<ReceivedResponseBody>> {
-    let bodyless = *method == Method::HEAD
-        || matches!(
-            parts.status,
-            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-        );
     let reusable = keep_alive
         && !has_connection_token(&parts.headers, "close")
         && (parts.version == Version::HTTP_11
             || has_connection_token(&parts.headers, "keep-alive"));
-    let body = ReceivedResponseBody::new(&mut parts.headers, lease, bodyless, reusable)?;
+    let body = ReceivedResponseBody::new(&mut parts, lease, method, reusable)?;
     Ok(Response::from_parts(parts, body))
 }
 
@@ -191,6 +186,41 @@ mod tests {
         let response = decode_response(b"HTTP/1.1 404 Not Found\r\n\r\n".as_slice())?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(response.body().len(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn reset_content_discards_the_body_and_reuses_only_complete_framing() -> Result<()> {
+        for (fields_and_body, reuse) in [
+            (
+                "Content-Length: 4\r\nContent-Encoding: gzip\r\n\r\nbody",
+                true,
+            ),
+            (
+                "Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\nX-Test: yes\r\n\r\n",
+                true,
+            ),
+            ("Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n", false),
+        ] {
+            let pool = Pool::default();
+            let wire = format!("HTTP/1.1 205 Reset Content\r\n{fields_and_body}");
+            let (mut lease, mut peer, origin) = response_connection(&pool, wire.as_bytes())?;
+            assert_eq!(lease.reader_mut().unwrap().fill_buf()?, wire.as_bytes());
+            let response = decode_on_lease(lease, &Method::GET, true)?;
+            assert_eq!(response.status(), StatusCode::RESET_CONTENT);
+            assert_eq!(response.body().len(), Some(0));
+            assert!(response.body().trailers().is_none());
+            assert!(response.into_body().to_vec()?.is_empty());
+
+            if reuse {
+                assert!(pool
+                    .acquire(&origin, None)?
+                    .prepare(None, || unreachable!())?);
+            } else {
+                peer.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+                assert_eq!(peer.read(&mut [0])?, 0);
+            }
+        }
         Ok(())
     }
 
