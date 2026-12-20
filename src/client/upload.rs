@@ -1,9 +1,11 @@
 use super::decoder::read_response_head;
 use super::encoder::encode_request_head;
+use super::redirect::is_redirect;
 use super::stream::ConnectionReader;
-use crate::io::decoder::DEFAULT_SIZE;
+use crate::io::decoder::{has_connection_token, DEFAULT_SIZE};
 use crate::io::encoder::{encode_body_content, BodyEncoding};
 use crate::io::BUFFER_CAPACITY;
+use crate::model::header::LOCATION;
 use crate::model::{BodySource, Request};
 use http::response::Parts;
 use std::io::{BufWriter, ErrorKind, Result, Write};
@@ -86,11 +88,13 @@ impl UploadWriter<'_> {
                 Err(error) => return Err(error),
             }
         }
-        if self
-            .response
-            .as_ref()
-            .is_some_and(|head| head.status.is_client_error() || head.status.is_server_error())
-        {
+        if self.response.as_ref().is_some_and(|head| {
+            head.status.is_client_error()
+                || head.status.is_server_error()
+                || (is_redirect(head.status)
+                    && head.headers.contains_key(LOCATION)
+                    && has_connection_token(&head.headers, "close"))
+        }) {
             return Err(ErrorKind::ConnectionAborted.into());
         }
         Ok(())

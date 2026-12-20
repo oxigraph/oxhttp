@@ -24,7 +24,7 @@ mod upload;
 use self::decoder::decode_response;
 use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
-use self::redirect::RedirectBody;
+use self::redirect::{is_redirect, RedirectBody};
 use self::stream::ConnectionReader;
 use self::upload::send_request;
 use crate::io::decoder::has_connection_token;
@@ -230,7 +230,7 @@ impl Client {
             let Some(location) = response
                 .headers()
                 .get(LOCATION)
-                .filter(|_| self.redirection_limit > 0)
+                .filter(|_| self.redirection_limit > 0 && is_redirect(response.status()))
             else {
                 return Ok(response);
             };
@@ -239,8 +239,7 @@ impl Client {
                     request.method() == Method::POST
                 }
                 StatusCode::SEE_OTHER => !matches!(*request.method(), Method::GET | Method::HEAD),
-                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
-                _ => return Ok(response),
+                _ => false,
             };
             let location = location.to_str().map_err(invalid_data_error)?;
             let uri = join_urls(request.uri(), location)?;
@@ -702,22 +701,22 @@ mod tests {
         Request::builder().uri(uri).body(std::io::empty()).unwrap()
     }
 
+    struct Upload(std::io::Take<std::io::Repeat>);
+
+    impl Read for Upload {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl BodySource for Upload {
+        fn framing(&self) -> BodyFraming<'_> {
+            BodyFraming::Fixed(self.0.limit())
+        }
+    }
+
     #[test]
     fn stops_upload_on_early_final_response() -> Result<()> {
-        struct Upload(std::io::Take<std::io::Repeat>);
-
-        impl Read for Upload {
-            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-                self.0.read(buf)
-            }
-        }
-
-        impl BodySource for Upload {
-            fn framing(&self) -> BodyFraming<'_> {
-                BodyFraming::Fixed(self.0.limit())
-            }
-        }
-
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let uri = format!("http://{}/", listener.local_addr()?);
         let peer = thread::spawn(move || -> Result<()> {
@@ -739,6 +738,38 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(response.into_body().to_string()?, "stop");
         assert!(upload.0.limit() > 0);
+        peer.join().unwrap()
+    }
+
+    #[test]
+    fn stops_upload_before_following_an_early_redirect() -> Result<()> {
+        const UPLOAD_LENGTH: u64 = 128 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let uri = format!("http://{}/", listener.local_addr()?);
+        let peer = thread::spawn(move || -> Result<()> {
+            let mut reader = accept(&listener)?;
+            assert!(read_head(&mut reader)?.starts_with("POST / HTTP/1.1\r\n"));
+            reader.read_exact(&mut [0])?;
+            reader.get_mut().write_all(
+                b"HTTP/1.1 303 See Other\r\nLocation: /next\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )?;
+            let remaining = std::io::copy(&mut reader, &mut std::io::sink())?;
+            assert!(1 + remaining < UPLOAD_LENGTH);
+
+            let mut reader = accept(&listener)?;
+            let head = read_head(&mut reader)?;
+            assert!(head.starts_with("GET /next HTTP/1.1\r\n"));
+            assert!(!head.contains("\r\ncontent-length:"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        });
+        let upload = Upload(std::io::repeat(b'x').take(UPLOAD_LENGTH));
+        let response = Client::new()
+            .with_global_timeout(TIMEOUT)
+            .with_redirection_limit(1)
+            .request(Request::post(uri).body(upload).unwrap())?;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
         peer.join().unwrap()
     }
 
