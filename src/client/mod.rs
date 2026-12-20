@@ -62,7 +62,7 @@ use rustls::RootCertStore;
     ),
     not(feature = "native-tls")
 ))]
-use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use rustls::{crypto::CryptoProvider, ClientConfig, ClientConnection, StreamOwned};
 #[cfg(all(
     any(
         feature = "rustls-aws-lc-webpki",
@@ -77,7 +77,7 @@ use rustls_pki_types::ServerName;
     any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native"),
     not(feature = "native-tls")
 ))]
-use rustls_platform_verifier::ConfigVerifierExt;
+use rustls_platform_verifier::BuilderVerifierExt;
 use std::borrow::Cow;
 use std::io::{Error, ErrorKind, Result};
 use std::mem::take;
@@ -397,7 +397,7 @@ impl Client {
             let server_name = ServerName::try_from(origin.host.as_ref())
                 .map_err(invalid_input_error)?
                 .to_owned();
-            let connection = ClientConnection::new(Arc::clone(rustls_config()), server_name)
+            let connection = ClientConnection::new(Arc::clone(rustls_config()?), server_name)
                 .map_err(Error::other)?;
             return Ok(ConnectionReader::from_tls(
                 rustls_reader::RustlsReader::new(StreamOwned::new(connection, stream)),
@@ -552,21 +552,37 @@ fn native_tls_connector() -> Result<&'static TlsConnector> {
     ),
     not(feature = "native-tls")
 ))]
-fn rustls_config() -> &'static Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG.get_or_init(|| {
-        #[cfg(any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native"))]
-        let config = ClientConfig::with_platform_verifier()
-            .expect("Failed to load the certificate needed to build TLS configuration");
-        #[cfg(not(any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native")))]
-        #[allow(deprecated)] // TODO: use better ClientConfig API
-        let config = ClientConfig::builder()
-            .with_root_certificates(RootCertStore {
+fn rustls_config() -> Result<&'static Arc<ClientConfig>> {
+    static CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, rustls::Error>> =
+        OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            #[cfg(any(feature = "rustls-aws-lc-native", feature = "rustls-aws-lc-webpki"))]
+            use rustls::crypto::aws_lc_rs::default_provider;
+            #[cfg(not(any(
+                feature = "rustls-aws-lc-native",
+                feature = "rustls-aws-lc-webpki"
+            )))]
+            #[allow(deprecated)]
+            use rustls::crypto::ring::default_provider;
+
+            // Keep using the Ring provider API available in older Rustls releases.
+            #[allow(deprecated)]
+            let provider = CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(default_provider()));
+            let builder = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?;
+            #[cfg(any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native"))]
+            let builder = builder.with_platform_verifier()?;
+            #[cfg(not(any(feature = "rustls-aws-lc-native", feature = "rustls-ring-native")))]
+            let builder = builder.with_root_certificates(RootCertStore {
                 roots: TLS_SERVER_ROOTS.to_vec(),
-            })
-            .with_no_client_auth();
-        Arc::new(config)
-    })
+            });
+            Ok(Arc::new(builder.with_no_client_auth()))
+        })
+        .as_ref()
+        .map_err(|error| Error::other(error.clone()))
 }
 
 fn take_url_basic_auth(uri: &mut Uri) -> Result<Option<HeaderValue>> {
@@ -659,6 +675,17 @@ mod tests {
             response.headers()["content-type"],
             "text/html; charset=utf-8"
         );
+        Ok(())
+    }
+
+    #[cfg(all(
+        not(feature = "native-tls"),
+        any(feature = "rustls-ring-native", feature = "rustls-ring-webpki"),
+        any(feature = "rustls-aws-lc-native", feature = "rustls-aws-lc-webpki")
+    ))]
+    #[test]
+    fn configures_rustls_with_both_providers_enabled() -> Result<()> {
+        rustls_config()?;
         Ok(())
     }
 

@@ -63,6 +63,8 @@ jobs:
         if: ${{ matrix.os != 'windows-latest' }}
       - run: cargo test --features rustls-aws-lc-webpki
         if: ${{ matrix.os != 'windows-latest' }}
+      - run: cargo test --lib --features rustls-ring-webpki,rustls-aws-lc-webpki configures_rustls_with_both_providers_enabled
+        if: ${{ matrix.os == 'ubuntu-latest' }}
       - run: cargo test --features flate2
       - run: cargo test --all-features
         if: ${{ matrix.os != 'windows-latest' }}
