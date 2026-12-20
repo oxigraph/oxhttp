@@ -50,8 +50,9 @@ impl ReceivedResponseBody {
         } else if reader.len() == Some(0) {
             reader.lease.finish(reusable);
         }
+        let headers = (!bodyless && !discard).then_some(&mut parts.headers);
         Ok(Self {
-            body: DecodedBody::new(reader, (!bodyless && !discard).then_some(&parts.headers))?,
+            body: DecodedBody::new(reader, headers)?,
         })
     }
 

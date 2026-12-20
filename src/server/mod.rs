@@ -680,6 +680,7 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     #[cfg(feature = "flate2")]
     #[test]
     fn test_read_compressed_request_after_continue() -> Result<()> {
+        use crate::model::header::CONTENT_ENCODING;
         use flate2::write::{GzEncoder, ZlibEncoder};
         use flate2::Compression;
 
@@ -696,6 +697,7 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let response = test_exchange(
             b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Encoding: GZIP, Deflate\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
             |mut request| {
+                assert!(!request.headers().contains_key(CONTENT_ENCODING));
                 let mut decoded = Vec::new();
                 request.body_mut().read_to_end(&mut decoded).unwrap();
                 assert_eq!(request.body().trailers().unwrap()["x-test"], "yes");

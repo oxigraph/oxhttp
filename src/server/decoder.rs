@@ -271,10 +271,13 @@ mod tests {
 
     #[test]
     fn decode_request_with_body() -> Result<()> {
-        let mut read =
-            b"GET / HTTP/1.1\nHost: www.example.org:8001\ncontent-length: 9\n\nfoobarbar"
-                .as_slice();
+        let mut read = b"POST / HTTP/1.1\nHost: www.example.org:8001\ncontent-length: 9\ncontent-length: 9\n\nfoobarbar"
+            .as_slice();
         let request = decode_request_body(decode_request_headers(&mut read)?, read)?;
+        assert_eq!(
+            request.headers().get_all("content-length").iter().count(),
+            1
+        );
         assert_eq!(request.into_body().to_string()?, "foobarbar");
         Ok(())
     }
@@ -336,19 +339,6 @@ mod tests {
                 .map(|e| e.kind()),
             Some(ErrorKind::ConnectionAborted)
         );
-        Ok(())
-    }
-
-    #[test]
-    fn decode_request_with_equal_content_lengths() -> Result<()> {
-        let mut wire = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nbody".as_slice();
-        let request = decode_request_headers(&mut wire)?;
-        let request = decode_request_body(request, wire)?;
-        assert_eq!(
-            request.headers().get_all("content-length").iter().count(),
-            1
-        );
-        assert_eq!(request.into_body().to_string()?, "body");
         Ok(())
     }
 }
