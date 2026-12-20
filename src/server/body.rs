@@ -1,12 +1,11 @@
-use super::stream::PendingContinue;
 use crate::io::content_encoding::DecodedBody;
 use crate::io::decoder::{read_fixed_body, transfer_framing, ChunkedDecoder, TransferFraming};
 use crate::model::{BodyFraming, BodySource, HeaderMap};
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Result, Take, Write};
+use std::io::{BufRead, BufReader, Error, Read, Result, Take, Write};
 use std::net::TcpStream;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A body received in an HTTP request.
 ///
@@ -117,8 +116,7 @@ impl Read for ReceivedRequestBody {
             return Ok(0);
         }
         if let Some(pending) = &self.pending_continue {
-            // The final response waits for this initialization to finish or claims it first.
-            pending.finish(|| (&*self.writer).write_all(b"HTTP/1.1 100 Continue\r\n\r\n"))?;
+            pending.send(&self.writer)?;
             self.pending_continue = None;
         }
         self.body.read(buf)
@@ -243,6 +241,34 @@ impl Read for BodyReader {
                 result
             }
         }
+    }
+}
+
+
+/// Shared by the request body and the connection until the final response starts.
+#[derive(Clone, Default)]
+pub(super) struct PendingContinue(Arc<OnceLock<Result<()>>>);
+
+impl PendingContinue {
+    fn send(&self, mut stream: &TcpStream) -> Result<()> {
+        self.0
+            .get_or_init(|| stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n"))
+            .as_ref()
+            .copied()
+            .map_err(|error| {
+                error.raw_os_error().map_or_else(
+                    || Error::new(error.kind(), error.to_string()),
+                    Error::from_raw_os_error,
+                )
+            })
+    }
+
+    pub(super) fn before_response(mut self, stream: &TcpStream) -> Result<()> {
+        // The last remaining owner can skip the interim response if no body read tried to send it.
+        if Arc::get_mut(&mut self.0).is_some_and(|state| state.get().is_none()) {
+            return Ok(());
+        }
+        self.send(stream)
     }
 }
 
