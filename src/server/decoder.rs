@@ -6,7 +6,6 @@ use crate::model::header::HOST;
 use crate::model::uri::{Authority, Scheme};
 use crate::model::{HeaderValue, Method, Request, Uri, Version};
 use crate::utils::{invalid_data_error, unsupported_error};
-use http::{HeaderMap, HeaderName};
 use httparse::ParserConfig;
 use std::io::{BufRead, BufReader, Result};
 use std::mem::MaybeUninit;
@@ -59,35 +58,62 @@ pub(super) fn decode_request_headers(reader: &mut impl BufRead) -> Result<Reques
     let mut uri_parts = Uri::try_from(path)
         .map_err(invalid_data_error)?
         .into_parts();
-    if *uri_parts.scheme.get_or_insert(Scheme::HTTP) != Scheme::HTTP {
-        return Err(invalid_data_error("The HTTP URL scheme must be 'http'"));
-    }
-    if let Some(host) = unique_header(request.headers(), &HOST)? {
-        uri_parts.authority.get_or_insert(parse_host(host)?);
-    } else if request.version() == Version::HTTP_11 || uri_parts.authority.is_none() {
-        return Err(invalid_data_error("No host header in HTTP request"));
+    let host = decode_host(&request)?;
+    match (&uri_parts.scheme, &uri_parts.authority) {
+        (Some(scheme), _) if *scheme != Scheme::HTTP => {
+            return Err(invalid_data_error("The HTTP URL scheme must be 'http'"));
+        }
+        (Some(_), Some(authority)) => {
+            if !valid_host_authority(authority) {
+                return Err(invalid_data_error("Invalid request target authority"));
+            }
+            if host.is_some() {
+                request.headers_mut().insert(
+                    HOST,
+                    HeaderValue::from_str(authority.as_str()).map_err(invalid_data_error)?,
+                );
+            }
+        }
+        _ => {
+            uri_parts.authority = uri_parts.authority.or(host);
+            uri_parts.scheme = uri_parts.authority.as_ref().map(|_| Scheme::HTTP);
+        }
     }
     *request.uri_mut() = Uri::from_parts(uri_parts).map_err(invalid_data_error)?;
     Ok(request)
 }
 
-fn parse_host(value: &HeaderValue) -> Result<Authority> {
+fn decode_host(request: &Request<()>) -> Result<Option<Authority>> {
+    let mut hosts = request.headers().get_all(HOST).into_iter();
+    let Some(value) = hosts.next() else {
+        return if request.version() == Version::HTTP_11 {
+            Err(invalid_data_error("No host header in HTTP request"))
+        } else {
+            Ok(None)
+        };
+    };
+    if hosts.next().is_some() {
+        return Err(invalid_data_error("Host must be set only once"));
+    }
     let authority = Authority::try_from(value.as_bytes())
         .map_err(|e| invalid_data_error(format!("Invalid host header value: {e}")))?;
-    let host = authority.host();
-    // The full authority must be just the host and an optional port.
-    let valid_port = if let Some(suffix) = authority.as_str().strip_prefix(host) {
-        suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
-    } else {
-        false
-    };
-    if host.is_empty() || !valid_port || !valid_host_name(host) {
+    if !valid_host_authority(&authority) {
         return Err(invalid_data_error("Invalid host header value"));
     }
-    Ok(authority)
+    Ok(Some(authority))
+}
+
+fn valid_host_authority(authority: &Authority) -> bool {
+    let host = authority.host();
+    // The full authority must be just the host and an optional port.
+    !host.is_empty()
+        && valid_host_name(host)
+        && authority.as_str().strip_prefix(host).is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix
+                    .strip_prefix(':')
+                    .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 fn valid_host_name(host: &str) -> bool {
@@ -117,15 +143,6 @@ pub(super) fn decode_request_body(
     let (mut parts, ()) = request.into_parts();
     let body = ReceivedRequestBody::new(&mut parts.headers, reader, writer)?;
     Ok(Request::from_parts(parts, body))
-}
-
-fn unique_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a HeaderValue>> {
-    let mut headers = headers.get_all(name).iter();
-    let value = headers.next();
-    if headers.next().is_some() {
-        return Err(invalid_data_error(format!("{name} must be set only once")));
-    }
-    Ok(value)
 }
 
 #[cfg(test)]
@@ -167,15 +184,22 @@ mod tests {
     }
 
     #[test]
-    fn decode_request_target_absolute_form_with_host() -> Result<()> {
-        let request = decode_request_headers(
-            &mut b"GET http://www.example.org/pub/WWW/TheProject.html HTTP/1.1\nHost: example.com\n\n"
-                .as_slice(),
-        )?;
-        assert_eq!(
-            request.uri().to_string(),
-            "http://www.example.org/pub/WWW/TheProject.html"
-        );
+    fn decode_request_target_absolute_form_uses_target_authority() -> Result<()> {
+        let target = "http://www.example.org:8080/where?q=now";
+        for (version, host, expected_host) in [
+            ("HTTP/1.0", "", None),
+            (
+                "HTTP/1.1",
+                "Host: example.com\r\n",
+                Some("www.example.org:8080"),
+            ),
+        ] {
+            let wire = format!("GET {target} {version}\r\n{host}\r\n");
+            let request = decode_request_headers(&mut wire.as_bytes())?;
+            assert_eq!(request.uri(), target);
+            let host = request.headers().get(HOST).map(HeaderValue::as_bytes);
+            assert_eq!(host, expected_host.map(str::as_bytes));
+        }
         Ok(())
     }
 
@@ -195,12 +219,12 @@ mod tests {
     }
 
     #[test]
-    fn decode_request_target_absolute_form_wrong_scheme() {
-        assert!(decode_request_headers(
-            &mut b"GET https://www.example.org/pub/WWW/TheProject.html HTTP/1.1\nHost: www.example.org\n\n"
-                .as_slice(),
-        )
-        .is_err());
+    fn rejects_invalid_absolute_request_targets() {
+        for target in ["https://example.com/", "http://user@example.com/"] {
+            let wire = format!("GET {target} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            let error = decode_request_headers(&mut wire.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{target}");
+        }
     }
 
     #[test]
@@ -312,16 +336,6 @@ mod tests {
                 .map(|e| e.kind()),
             Some(ErrorKind::ConnectionAborted)
         );
-        Ok(())
-    }
-
-    #[test]
-    fn decode_request_http_1_0() -> Result<()> {
-        let mut read =
-            b"POST http://example.com/foo HTTP/1.0\r\ncontent-length: 12\r\n\r\nfoobar".as_slice();
-        let request = decode_request_body(decode_request_headers(&mut read)?, read)?;
-        assert_eq!(request.version(), Version::HTTP_10);
-        assert_eq!(request.uri().to_string(), "http://example.com/foo");
         Ok(())
     }
 

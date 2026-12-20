@@ -1030,12 +1030,22 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
             }
         }
 
-        for (request_version, response_version, status_line) in [
-            ("HTTP/1.0", Version::HTTP_11, "HTTP/1.1 200 OK"),
-            ("HTTP/1.1", Version::HTTP_10, "HTTP/1.0 200 OK"),
+        for (wire, uri, response_version, status_line) in [
+            (
+                "GET /search?q=term HTTP/1.0\r\n\r\n",
+                "/search?q=term",
+                Version::HTTP_11,
+                "HTTP/1.1 200 OK",
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "http://localhost/",
+                Version::HTTP_10,
+                "HTTP/1.0 200 OK",
+            ),
         ] {
-            let request = format!("GET / {request_version}\r\nHost: localhost\r\n\r\n");
-            let response = serve_test_requests(request.as_bytes(), move |_| {
+            let response = serve_test_requests(wire.as_bytes(), move |request| {
+                assert_eq!(request.uri(), uri);
                 Response::builder()
                     .version(response_version)
                     .body(Stream(b"streamed"))
