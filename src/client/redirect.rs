@@ -1,9 +1,20 @@
-use crate::model::{BodyFraming, BodySource};
+use crate::model::{BodyFraming, BodySource, StatusCode};
 use crate::utils::unsupported_error;
 use std::io::{Cursor, Read, Result};
 use std::mem::replace;
 
 const REPLAY_LIMIT: usize = 64 * 1024;
+
+pub(super) fn is_redirect(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
 
 /// Keeps a bounded copy of a body as it is sent, for redirects that require it again.
 pub(super) struct RedirectBody<B> {
