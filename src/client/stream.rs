@@ -130,6 +130,26 @@ impl ConnectionReader {
     }
 }
 
+#[cfg(any(
+    feature = "native-tls",
+    feature = "rustls-aws-lc-webpki",
+    feature = "rustls-ring-webpki",
+    feature = "rustls-aws-lc-native",
+    feature = "rustls-ring-native"
+))]
+impl Drop for ConnectionReader {
+    fn drop(&mut self) {
+        if let Self::Tls(reader) = self {
+            let stream = reader.get_mut();
+            // Pool eviction can drop connections while holding the pool lock.
+            // Let's avoid blocking the client for that
+            if stream.get_ref().set_nonblocking(true).is_ok() {
+                let _ = stream.shutdown();
+            }
+        }
+    }
+}
+
 impl Read for ConnectionReader {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
