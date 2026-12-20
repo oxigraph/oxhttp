@@ -226,7 +226,7 @@ impl Lease {
         connect: impl FnOnce() -> Result<ConnectionReader>,
     ) -> Result<bool> {
         if let Some(connection) = &mut self.connection {
-            if connection.reader.is_idle_tcp_usable() {
+            if connection.reader.is_idle_usable() {
                 if connection.timeout != timeout {
                     connection.reader.set_timeouts(timeout)?;
                     connection.timeout = timeout;
