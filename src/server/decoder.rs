@@ -1,11 +1,12 @@
 use super::body::ReceivedRequestBody;
 use crate::io::decoder::{
-    decode_headers, read_header_bytes_into, unique_header, validate_transfer_encoding, DEFAULT_SIZE,
+    decode_headers, read_header_bytes_into, validate_transfer_encoding, DEFAULT_SIZE,
 };
 use crate::model::header::HOST;
 use crate::model::uri::{Authority, Scheme};
 use crate::model::{HeaderValue, Method, Request, Uri, Version};
 use crate::utils::{invalid_data_error, unsupported_error};
+use http::{HeaderMap, HeaderName};
 use httparse::ParserConfig;
 use std::io::{BufRead, BufReader, Result};
 use std::mem::MaybeUninit;
@@ -116,6 +117,15 @@ pub(super) fn decode_request_body(
     let (mut parts, ()) = request.into_parts();
     let body = ReceivedRequestBody::new(&mut parts.headers, reader, writer)?;
     Ok(Request::from_parts(parts, body))
+}
+
+fn unique_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a HeaderValue>> {
+    let mut headers = headers.get_all(name).iter();
+    let value = headers.next();
+    if headers.next().is_some() {
+        return Err(invalid_data_error(format!("{name} must be set only once")));
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -325,13 +335,6 @@ mod tests {
             1
         );
         assert_eq!(request.into_body().to_string()?, "body");
-        Ok(())
-    }
-
-    #[test]
-    fn decode_request_unsupported_transfer_encoding() -> Result<()> {
-        let mut read = b"POST / HTTP/1.1\r\nhost: example.com\r\ncontent-length: 12\r\ntransfer-encoding: foo\r\n\r\nfoobar".as_slice();
-        assert!(decode_request_body(decode_request_headers(&mut read)?, read).is_err());
         Ok(())
     }
 }

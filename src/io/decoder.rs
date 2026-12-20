@@ -1,7 +1,8 @@
 use crate::model::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
 use crate::model::{HeaderMap, HeaderName, HeaderValue, Version};
-use crate::utils::invalid_data_error;
+use crate::utils::{invalid_data_error, unsupported_error};
 use httparse::Header;
+use std::borrow::Cow;
 use std::cmp::min;
 use std::io::{BufRead, Error, ErrorKind, Read, Result, Take};
 
@@ -52,21 +53,68 @@ pub(crate) fn validate_transfer_encoding(version: Version, headers: &HeaderMap) 
 }
 
 pub(crate) fn transfer_framing(headers: &mut HeaderMap) -> Result<Option<TransferFraming>> {
-    let Some(transfer_encoding) = unique_header(headers, &TRANSFER_ENCODING)? else {
+    if !headers.contains_key(TRANSFER_ENCODING) {
         return Ok(content_length(headers)?.map(TransferFraming::Fixed));
-    };
+    }
     if headers.contains_key(CONTENT_LENGTH) {
         return Err(invalid_data_error(
             "Transfer-Encoding and Content-Length should not be set at the same time",
         ));
     }
-    if transfer_encoding.as_ref().eq_ignore_ascii_case(b"chunked") {
-        return Ok(Some(TransferFraming::Chunked));
+    let mut fields = headers.get_all(TRANSFER_ENCODING).into_iter();
+    let mut unsupported = None;
+    while let Some(field) = fields.next() {
+        let mut input = trim_leading_ows(field.as_bytes());
+        while !input.is_empty() {
+            let (coding, rest) = split_token(input);
+            input = trim_leading_ows(rest);
+            if coding.eq_ignore_ascii_case(b"chunked") {
+                let only_separators =
+                    |value: &[u8]| value.iter().all(|byte| matches!(byte, b',' | b' ' | b'\t'));
+                if !only_separators(input) || !fields.all(|field| only_separators(field.as_bytes()))
+                {
+                    return Err(invalid_data_error(
+                        "Chunked must be the final transfer coding",
+                    ));
+                }
+                if let Some(coding) = unsupported {
+                    return Err(unsupported_error(format!(
+                        "Unsupported transfer coding: {}",
+                        String::from_utf8_lossy(coding)
+                    )));
+                }
+                return Ok(Some(TransferFraming::Chunked));
+            }
+            if !coding.is_empty() {
+                unsupported.get_or_insert(coding);
+                input = skip_transfer_parameters(input)
+                    .ok_or_else(|| invalid_data_error("Invalid transfer coding parameter"))?;
+            }
+            if !input.is_empty() {
+                input = trim_leading_ows(
+                    input
+                        .strip_prefix(b",")
+                        .ok_or_else(|| invalid_data_error("Invalid Transfer-Encoding list"))?,
+                );
+            }
+        }
     }
-    Err(invalid_data_error(format!(
-        "Transfer-Encoding: {} is not supported",
-        transfer_encoding.to_str().map_err(invalid_data_error)?
-    )))
+    Err(invalid_data_error(
+        "Unsupported Transfer-Encoding without a final chunked coding",
+    ))
+}
+
+fn skip_transfer_parameters(mut input: &[u8]) -> Option<&[u8]> {
+    while let Some(parameter) = input.strip_prefix(b";") {
+        let (name, rest) = split_token(trim_leading_ows(parameter));
+        if name.is_empty() {
+            return None;
+        }
+        let value = trim_leading_ows(rest).strip_prefix(b"=")?;
+        let (_, rest) = split_token_or_quoted_string(trim_leading_ows(value))?;
+        input = trim_leading_ows(rest);
+    }
+    Some(input)
 }
 
 fn content_length(headers: &mut HeaderMap) -> Result<Option<u64>> {
@@ -134,18 +182,6 @@ pub(crate) fn decode_headers(from: &[Header<'_>], to: &mut HeaderMap) -> Result<
     Ok(())
 }
 
-pub(crate) fn unique_header<'a>(
-    headers: &'a HeaderMap,
-    name: &HeaderName,
-) -> Result<Option<&'a HeaderValue>> {
-    let mut headers = headers.get_all(name).iter();
-    let value = headers.next();
-    if headers.next().is_some() {
-        return Err(invalid_data_error(format!("{name} must be set only once")));
-    }
-    Ok(value)
-}
-
 pub(crate) fn has_connection_token(headers: &HeaderMap, token: &str) -> bool {
     comma_separated_header_values(headers, &CONNECTION)
         .any(|option| option.eq_ignore_ascii_case(token.as_bytes()))
@@ -161,14 +197,44 @@ pub(crate) fn comma_separated_header_values<'a>(
         .into_iter()
         .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
         .filter_map(|mut member| {
-            while let [b' ' | b'\t', rest @ ..] = member {
-                member = rest;
-            }
+            member = trim_leading_ows(member);
             while let [rest @ .., b' ' | b'\t'] = member {
                 member = rest;
             }
             (!member.is_empty()).then_some(member)
         })
+}
+
+pub(crate) fn trim_leading_ows(mut input: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = input {
+        input = rest;
+    }
+    input
+}
+
+pub(crate) fn split_token(input: &[u8]) -> (&[u8], &[u8]) {
+    let len = input
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte))
+        .count();
+    input.split_at(len)
+}
+
+pub(crate) fn split_token_or_quoted_string(input: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
+    let Some(rest) = input.strip_prefix(b"\"") else {
+        let (token, rest) = split_token(input);
+        return (!token.is_empty()).then_some((Cow::Borrowed(token), rest));
+    };
+    let mut bytes = rest.iter();
+    let mut quoted = Vec::new();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            b'"' => return Some((Cow::Owned(quoted), bytes.as_slice())),
+            b'\\' => quoted.push(*bytes.next()?),
+            _ => quoted.push(byte),
+        }
+    }
+    None
 }
 
 /// Tracks chunk framing as bytes arrive from a caller-supplied reader.

@@ -1,8 +1,8 @@
+use crate::io::decoder::{split_token, split_token_or_quoted_string, trim_leading_ows};
 use crate::model::header::STRICT_TRANSPORT_SECURITY;
 use crate::model::uri::Scheme;
 use crate::model::{HeaderMap, Uri};
 use crate::utils::invalid_input_error;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Result;
 use std::str;
@@ -110,11 +110,11 @@ fn parse_policy(mut input: &[u8]) -> Option<(Duration, bool)> {
     let mut include_subdomains = false;
     let mut seen = HashSet::new();
     while !input.is_empty() {
-        let (name, rest) = split_token(trim_ows(input));
-        let (value, rest) = match trim_ows(rest) {
+        let (name, rest) = split_token(trim_leading_ows(input));
+        let (value, rest) = match trim_leading_ows(rest) {
             [b'=', rest @ ..] if !name.is_empty() => {
-                let (value, rest) = split_value(trim_ows(rest))?;
-                (Some(value), trim_ows(rest))
+                let (value, rest) = split_token_or_quoted_string(trim_leading_ows(rest))?;
+                (Some(value), trim_leading_ows(rest))
             }
             rest => (None, rest),
         };
@@ -146,38 +146,6 @@ fn parse_policy(mut input: &[u8]) -> Option<(Duration, bool)> {
         }
     }
     Some((max_age?, include_subdomains))
-}
-
-fn trim_ows(mut input: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = input {
-        input = rest;
-    }
-    input
-}
-
-fn split_token(input: &[u8]) -> (&[u8], &[u8]) {
-    let len = input
-        .iter()
-        .take_while(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(byte))
-        .count();
-    input.split_at(len)
-}
-
-fn split_value(input: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
-    let Some(rest) = input.strip_prefix(b"\"") else {
-        let (token, rest) = split_token(input);
-        return (!token.is_empty()).then_some((Cow::Borrowed(token), rest));
-    };
-    let mut bytes = rest.iter();
-    let mut quoted = Vec::new();
-    while let Some(&byte) = bytes.next() {
-        match byte {
-            b'"' => return Some((Cow::Owned(quoted), bytes.as_slice())),
-            b'\\' => quoted.push(*bytes.next()?),
-            _ => quoted.push(byte),
-        }
-    }
-    None
 }
 
 #[cfg(test)]
