@@ -236,19 +236,23 @@ mod tests {
         )?;
         assert_eq!(response.status(), StatusCode::OK);
         #[cfg(feature = "server")]
-        assert_eq!(
-            encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?,
-            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-test\r\n\r\n17\r\nWikipedia in\r\n\r\nchunks.\r\n0\r\nx-test: foo\r\netag: \"example\"\r\n\r\n"
-        );
-        #[cfg(not(feature = "server"))]
         {
-            let mut content = String::new();
-            response.body_mut().read_to_string(&mut content)?;
-            assert_eq!(content, "Wikipedia in\r\n\r\nchunks.");
+            let forwarded =
+                encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?;
+            response = decode_response(&forwarded)?;
+            assert_eq!(response.headers()["trailer"], "x-test");
         }
-        let mut body = response.into_body();
-        assert_eq!(body.trailers().unwrap()["x-test"], "foo");
-        assert_eq!(body.read(&mut [0])?, 0);
+        let body = response.body_mut();
+        let mut content = String::new();
+        body.read_to_string(&mut content)?;
+        assert_eq!(content, "Wikipedia in\r\n\r\nchunks.");
+        let trailers = body.trailers().unwrap();
+        assert_eq!(trailers["x-test"], "foo");
+        #[cfg(feature = "server")]
+        {
+            assert_eq!(trailers["etag"], "\"example\"");
+            assert!(!trailers.contains_key(CONTENT_TYPE));
+        }
         Ok(())
     }
 

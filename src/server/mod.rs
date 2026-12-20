@@ -504,8 +504,6 @@ mod tests {
     fn test_continue_before_streaming_response_that_reads_the_upload() -> Result<()> {
         use crate::model::BodyFraming;
 
-        static PREFIX: [u8; 2 * BUFFER_CAPACITY] = [b'a'; 2 * BUFFER_CAPACITY];
-
         struct Echo(std::io::Chain<&'static [u8], ReceivedRequestBody>);
 
         impl Read for Echo {
@@ -516,30 +514,23 @@ mod tests {
 
         impl BodySource for Echo {
             fn framing(&self) -> BodyFraming<'_> {
-                let (prefix, body) = self.0.get_ref();
-                BodyFraming::Fixed(prefix.len() as u64 + body.len().unwrap())
+                BodyFraming::Chunked { trailers: None }
             }
         }
 
         let response = test_exchange(
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
-            |request| Response::new(Echo(PREFIX.as_slice().chain(request.into_body()))),
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+            |request| Response::new(Echo(b"hello".as_slice().chain(request.into_body()))),
             |client| {
                 read_continue(client)?;
-                client.write_all(b"abcd")
+                assert_response_with_date(
+                    client,
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                )?;
+                client.write_all(b"x")
             },
         )?;
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
-            PREFIX.len() + 4
-        );
-        assert_eq!(
-            without_date_headers(&response)
-                .strip_prefix(&head)
-                .unwrap()
-                .as_bytes(),
-            [&PREFIX[..], b"abcd"].concat()
-        );
+        assert_eq!(response, "1\r\nx\r\n0\r\n\r\n");
         Ok(())
     }
 

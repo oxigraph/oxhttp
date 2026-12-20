@@ -1,4 +1,5 @@
 use crate::io::decoder::comma_separated_header_values;
+use crate::io::BUFFER_CAPACITY;
 use crate::model::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_ENCODING,
     CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_RANGE, CONTENT_TYPE, COOKIE, DATE,
@@ -100,17 +101,12 @@ pub(crate) fn encode_body_content(
         }
     };
 
-    let mut buffer = [0; 4096];
+    // Fit a full chunk and its framing in the server's buffered writer.
+    let mut buffer = vec![0; BUFFER_CAPACITY - (usize::BITS as usize / 4 + b"\r\n\r\n".len())];
     loop {
-        let mut read = 0;
-        while read < buffer.len() {
-            // We try to avoid too small chunks
-            let new_read = body.read(&mut buffer[read..])?;
-            if new_read == 0 {
-                break; // EOF
-            }
-            read += new_read;
-        }
+        // The next read may wait for the peer to receive the headers or a chunk.
+        writer.flush()?;
+        let read = body.read(&mut buffer)?;
         if read == 0 {
             break;
         }
