@@ -11,7 +11,8 @@ use self::stream::{FinalResponseWriter, PendingContinue};
 use crate::io::BUFFER_CAPACITY;
 use crate::model::header::{InvalidHeaderValue, CONNECTION, CONTENT_TYPE, EXPECT, SERVER};
 use crate::model::{
-    BodySource, HeaderMap, HeaderValue, ReceivedRequestBody, Request, Response, StatusCode, Version,
+    BodySource, HeaderMap, HeaderValue, Method, ReceivedRequestBody, Request, Response, StatusCode,
+    Version,
 };
 use std::fmt;
 use std::io::{BufReader, BufWriter, Cursor, Error, ErrorKind, Result, Write};
@@ -235,12 +236,14 @@ fn accept_request<B: BodySource>(
                         build_error(error),
                         server,
                         Version::HTTP_11,
+                        false,
                         true,
                         None,
                     )
                 }
             }
         };
+        let skip_body = request.method() == Method::HEAD;
         let request_version = request.version();
         let mut expect_continue = false;
         for expectation in parse_expect(request.headers()) {
@@ -256,6 +259,7 @@ fn accept_request<B: BodySource>(
                     ),
                     server,
                     request_version,
+                    skip_body,
                     true,
                     None,
                 );
@@ -271,6 +275,7 @@ fn accept_request<B: BodySource>(
                     build_error(error),
                     server,
                     request_version,
+                    skip_body,
                     true,
                     None,
                 )
@@ -299,6 +304,7 @@ fn accept_request<B: BodySource>(
             response,
             server,
             request_version,
+            skip_body,
             next_reader.is_none(),
             pending_continue.as_ref(),
         )?;
@@ -329,6 +335,7 @@ fn write_response(
     mut response: Response<impl BodySource>,
     server: Option<&HeaderValue>,
     request_version: Version,
+    skip_body: bool,
     close: bool,
     pending_continue: Option<&PendingContinue>,
 ) -> Result<()> {
@@ -357,6 +364,7 @@ fn write_response(
             },
         ),
         request_version,
+        skip_body,
         close,
     )?
     .flush()
@@ -852,6 +860,52 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
             ["GET / HTTP/1.1\nhost: localhost:9999\nfoo\n\n"],
             ["HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-type: text/plain; charset=utf-8\r\nserver: OxHTTP/1.0\r\ncontent-length: 19\r\n\r\ninvalid header name"],
         )
+    }
+
+    #[test]
+    fn test_head_response_ends_at_headers_on_a_persistent_connection() -> Result<()> {
+        let response = serve_test_requests(
+            concat!(
+                "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+            |_| Response::new(b"hello".as_slice()),
+        )?;
+        assert_eq!(
+            response,
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_head_errors_after_header_decoding_have_no_body() -> Result<()> {
+        for (headers, status) in [
+            (
+                "Host: localhost\r\nContent-Length: nope\r\n",
+                "400 Bad Request",
+            ),
+            (
+                "Host: localhost\r\nExpect: unknown\r\n",
+                "417 Expectation Failed",
+            ),
+        ] {
+            let request = format!("HEAD / HTTP/1.1\r\n{headers}\r\n");
+            let response = serve_test_requests(request.as_bytes(), |_| -> Response<&[u8]> {
+                panic!("Invalid request reached the handler")
+            })?;
+            assert_eq!(
+                response,
+                format!(
+                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: text/plain; charset=utf-8\r\n\r\n"
+                )
+            );
+        }
+        Ok(())
     }
 
     #[test]
