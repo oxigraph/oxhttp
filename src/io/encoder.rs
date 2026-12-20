@@ -1,12 +1,20 @@
+use crate::io::decoder::comma_separated_header_values;
 use crate::model::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, EXPECT, HOST, PROXY_AUTHORIZATION, TE,
-    TRAILER, TRANSFER_ENCODING, UPGRADE,
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION, CONTENT_ENCODING,
+    CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_RANGE, CONTENT_TYPE, COOKIE, DATE,
+    ETAG, EXPECT, EXPIRES, HOST, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+    IF_UNMODIFIED_SINCE, LOCATION, MAX_FORWARDS, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, RANGE,
+    RETRY_AFTER, SET_COOKIE, STRICT_TRANSPORT_SECURITY, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    VARY, WWW_AUTHENTICATE,
 };
 use crate::model::{BodyFraming, BodySource, HeaderMap, HeaderName, HeaderValue, Version};
 use crate::utils::invalid_input_error;
 use std::io::{copy, Error, ErrorKind, Read, Result, Write};
 
-pub(crate) fn encode_headers(headers: &HeaderMap, writer: &mut impl Write) -> Result<()> {
+pub(crate) fn encode_headers<'a>(
+    headers: impl IntoIterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+    writer: &mut impl Write,
+) -> Result<()> {
     for (name, value) in headers {
         encode_header(name, value, writer)?;
     }
@@ -23,14 +31,14 @@ pub(crate) fn encode_header(
     writer.write_all(b"\r\n")
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum BodyEncoding {
     Fixed(u64),
-    Chunked,
+    Chunked(Vec<HeaderName>),
 }
 
 pub(crate) fn encode_body_head(
     body: &impl BodySource,
+    headers: &HeaderMap,
     writer: &mut impl Write,
     must_include_body: bool,
 ) -> Result<BodyEncoding> {
@@ -41,13 +49,30 @@ pub(crate) fn encode_body_head(
             }
             BodyEncoding::Fixed(length)
         }
-        BodyFraming::Chunked { .. } => {
+        BodyFraming::Chunked { trailers } => {
             encode_header(
                 &TRANSFER_ENCODING,
                 &HeaderValue::from_static("chunked"),
                 writer,
             )?;
-            BodyEncoding::Chunked
+            let mut declared = Vec::new();
+            let names = comma_separated_header_values(headers, &TRAILER)
+                .filter_map(|name| HeaderName::from_bytes(name).ok())
+                .chain(trailers.into_iter().flat_map(HeaderMap::keys).cloned());
+            for name in names {
+                if !forbidden_trailer(&name) && !declared.contains(&name) {
+                    declared.push(name);
+                }
+            }
+            if !declared.is_empty() {
+                encode_header(
+                    &TRAILER,
+                    &HeaderValue::from_str(&declared.join(", "))
+                        .expect("composed of valid trailer names"),
+                    writer,
+                )?;
+            }
+            BodyEncoding::Chunked(declared)
         }
     };
     writer.write_all(b"\r\n")?;
@@ -59,18 +84,21 @@ pub(crate) fn encode_body_content(
     writer: &mut impl Write,
     framing: BodyEncoding,
 ) -> Result<()> {
-    if let BodyEncoding::Fixed(length) = framing {
-        if length > 0 {
-            let copied = copy(&mut body.take(length), writer)?;
-            if copied != length {
-                return Err(Error::new(
-                    ErrorKind::UnexpectedEof,
-                    format!("Expected {length} body bytes, read {copied}"),
-                ));
+    let declared = match framing {
+        BodyEncoding::Chunked(declared) => declared,
+        BodyEncoding::Fixed(length) => {
+            if length > 0 {
+                let copied = copy(&mut body.take(length), writer)?;
+                if copied != length {
+                    return Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        format!("Expected {length} body bytes, read {copied}"),
+                    ));
+                }
             }
+            return Ok(());
         }
-        return Ok(());
-    }
+    };
 
     let mut buffer = [0; 4096];
     loop {
@@ -95,27 +123,67 @@ pub(crate) fn encode_body_content(
     };
     writer.write_all(b"0\r\n")?;
     if let Some(trailers) = trailers {
-        const RESERVED_TRAILERS: [HeaderName; 12] = [
-            AUTHORIZATION,
-            CONNECTION,
-            CONTENT_LENGTH,
-            COOKIE,
-            EXPECT,
-            HOST,
-            HeaderName::from_static("keep-alive"),
-            PROXY_AUTHORIZATION,
-            TE,
-            TRAILER,
-            TRANSFER_ENCODING,
-            UPGRADE,
-        ];
         for (name, value) in trailers {
-            if !RESERVED_TRAILERS.contains(name) {
+            if declared.contains(name) || allowed_undeclared_trailer(name) {
                 encode_header(name, value, writer)?;
             }
         }
     }
     writer.write_all(b"\r\n")
+}
+
+fn forbidden_trailer(name: &HeaderName) -> bool {
+    [
+        AUTHORIZATION,
+        CACHE_CONTROL,
+        CONNECTION,
+        CONTENT_DISPOSITION,
+        CONTENT_ENCODING,
+        CONTENT_LANGUAGE,
+        CONTENT_LENGTH,
+        CONTENT_LOCATION,
+        CONTENT_RANGE,
+        CONTENT_TYPE,
+        COOKIE,
+        DATE,
+        EXPECT,
+        EXPIRES,
+        HOST,
+        IF_MATCH,
+        IF_MODIFIED_SINCE,
+        IF_NONE_MATCH,
+        IF_RANGE,
+        IF_UNMODIFIED_SINCE,
+        HeaderName::from_static("keep-alive"),
+        LOCATION,
+        MAX_FORWARDS,
+        PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION,
+        RANGE,
+        RETRY_AFTER,
+        SET_COOKIE,
+        STRICT_TRANSPORT_SECURITY,
+        TE,
+        TRAILER,
+        TRANSFER_ENCODING,
+        UPGRADE,
+        VARY,
+        WWW_AUTHENTICATE,
+    ]
+    .contains(name)
+}
+
+fn allowed_undeclared_trailer(name: &HeaderName) -> bool {
+    [
+        ACCEPT_RANGES,
+        HeaderName::from_static("content-digest"),
+        ETAG,
+        HeaderName::from_static("repr-digest"),
+        HeaderName::from_static("server-timing"),
+        HeaderName::from_static("signature"),
+        HeaderName::from_static("signature-input"),
+    ]
+    .contains(name)
 }
 
 pub(crate) fn serialize_version(version: Version) -> Result<&'static str> {

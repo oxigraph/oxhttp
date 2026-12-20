@@ -73,7 +73,6 @@ mod tests {
     use crate::client::pool::{Origin, Pool};
     use crate::client::stream::ConnectionReader;
     use crate::model::header::{CONTENT_ENCODING, CONTENT_TYPE};
-    use crate::model::HeaderName;
     #[cfg(feature = "server")]
     use crate::server::encoder::encode_response;
     #[cfg(feature = "flate2")]
@@ -246,23 +245,24 @@ mod tests {
     }
 
     #[test]
-    fn decode_response_with_trailer() -> Result<()> {
-        let response = decode_response(
-            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding:chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\ntest: foo\r\n\r\n".as_slice()
+    fn decode_and_forward_chunked_trailers() -> Result<()> {
+        let mut response = decode_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Test, Content-Type\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Test: foo\r\nETag: \"example\"\r\nContent-Type: text/plain\r\n\r\n",
         )?;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers().get(CONTENT_TYPE).unwrap(), "text/plain");
-        let mut buf = String::new();
-        let mut body = response.into_body();
-        body.read_to_string(&mut buf)?;
-        assert_eq!(buf, "Wikipedia in\r\n\r\nchunks.");
+        #[cfg(feature = "server")]
         assert_eq!(
-            body.trailers()
-                .unwrap()
-                .get(HeaderName::from_static("test"))
-                .unwrap(),
-            "foo"
+            encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?,
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-test\r\n\r\n17\r\nWikipedia in\r\n\r\nchunks.\r\n0\r\nx-test: foo\r\netag: \"example\"\r\n\r\n"
         );
+        #[cfg(not(feature = "server"))]
+        {
+            let mut content = String::new();
+            response.body_mut().read_to_string(&mut content)?;
+            assert_eq!(content, "Wikipedia in\r\n\r\nchunks.");
+        }
+        let mut body = response.into_body();
+        assert_eq!(body.trailers().unwrap()["x-test"], "foo");
         assert_eq!(body.read(&mut [0])?, 0);
         Ok(())
     }
@@ -275,19 +275,6 @@ mod tests {
 
         let encoded = encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?;
         assert_eq!(encoded, b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nllo");
-        Ok(())
-    }
-
-    #[cfg(feature = "server")]
-    #[test]
-    fn encode_received_body_with_trailers() -> Result<()> {
-        let encoded = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\ntest: foo\r\n\r\n";
-        let mut response = decode_response(encoded)?;
-
-        assert_eq!(
-            encode_response(&mut response, Vec::new(), Version::HTTP_11, false, false)?,
-            encoded
-        );
         Ok(())
     }
 

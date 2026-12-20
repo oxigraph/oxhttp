@@ -1,7 +1,7 @@
 use crate::io::encoder::{
     encode_body_head, encode_header, encode_headers, serialize_version, BodyEncoding,
 };
-use crate::model::header::HOST;
+use crate::model::header::{HOST, TRAILER};
 use crate::model::{BodySource, HeaderValue, Method, Request};
 use crate::utils::invalid_input_error;
 use std::io::{Result, Write};
@@ -39,12 +39,13 @@ pub(super) fn encode_request_head(
     }
 
     encode_header(&HOST, &host, writer)?;
-    encode_headers(request.headers(), writer)?;
+    let headers = request.headers();
+    encode_headers(headers.iter().filter(|&(name, _)| *name != TRAILER), writer)?;
     let must_include_body = matches!(
         *request.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::QUERY
     );
-    encode_body_head(request.body(), writer, must_include_body)
+    encode_body_head(request.body(), headers, writer, must_include_body)
 }
 
 #[cfg(test)]
@@ -52,11 +53,9 @@ mod tests {
     use super::*;
     use crate::client::Client;
     use crate::io::encoder::encode_body_content;
-    use crate::model::header::{
-        ACCEPT, AUTHORIZATION, CONTENT_LANGUAGE, COOKIE, PROXY_AUTHORIZATION,
-    };
-    use crate::model::{BodyFraming, HeaderMap, HeaderValue, Version};
-    use std::io::{empty, Cursor, ErrorKind, Read};
+    use crate::model::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
+    use crate::model::{BodyFraming, HeaderMap, HeaderValue, StatusCode, Version};
+    use std::io::{empty, Cursor, ErrorKind, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
     use std::str;
     use std::time::Duration;
@@ -91,6 +90,7 @@ mod tests {
             .method(Method::POST)
             .uri("http://example.com/foo/bar?query#fragment")
             .header(ACCEPT, "application/json")
+            .header(TRAILER, "x-test")
             .body(body)
             .unwrap();
         let buffer = encode_request(&mut request)?;
@@ -117,27 +117,39 @@ mod tests {
     }
 
     #[test]
-    fn encode_post_request_with_chunked() -> Result<()> {
+    fn client_announces_and_filters_chunked_trailers() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let timeout = Duration::from_secs(3);
+        let peer = std::thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(timeout))?;
+            let expected = format!(
+                "POST / HTTP/1.1\r\nhost: {address}\r\naccept-encoding: identity\r\ntransfer-encoding: chunked\r\ntrailer: x-test\r\n\r\nC\r\ntestbodybody\r\n0\r\nx-test: foo\r\n\r\n"
+            );
+            let mut wire = vec![0; expected.len()];
+            stream.read_exact(&mut wire)?;
+            assert_eq!(wire, expected.as_bytes());
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        });
         let mut trailers = HeaderMap::new();
-        trailers.append(CONTENT_LANGUAGE, HeaderValue::from_static("foo"));
-        for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
-            trailers.insert(name, HeaderValue::from_static("test"));
-        }
-
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("http://example.com/foo/bar?query#fragment")
+        trailers.insert("x-test", HeaderValue::from_static("foo"));
+        trailers.insert("x-undeclared", HeaderValue::from_static("bar"));
+        trailers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let request = Request::post(format!("http://{address}/"))
+            .header(TRAILER, "X-Test, Content-Type")
+            .header(TRAILER, "x-test")
+            .header(ACCEPT_ENCODING, "identity")
             .body(SimpleTrailers {
                 read: b"testbodybody".as_slice(),
                 trailers,
             })
             .unwrap();
-        let buffer = encode_request(&mut request)?;
-        assert_eq!(
-            str::from_utf8(&buffer).unwrap(),
-            "POST /foo/bar?query HTTP/1.1\r\nhost: example.com\r\ntransfer-encoding: chunked\r\n\r\nC\r\ntestbodybody\r\n0\r\ncontent-language: foo\r\n\r\n"
-        );
-        Ok(())
+        let response = Client::new()
+            .with_global_timeout(timeout)
+            .request(request)?;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        peer.join().unwrap()
     }
 
     #[test]
