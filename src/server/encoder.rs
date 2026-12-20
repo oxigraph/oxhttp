@@ -3,7 +3,7 @@ use crate::io::encoder::{
 };
 use crate::model::header::{CONNECTION, CONTENT_LENGTH, TRAILER, TRANSFER_ENCODING};
 use crate::model::{BodyFraming, BodySource, HeaderValue, Response, StatusCode, Version};
-use std::io::{copy, empty, Result, Write};
+use std::io::{copy, Result, Write};
 
 pub(crate) fn encode_response<W: Write>(
     response: &mut Response<impl BodySource>,
@@ -15,10 +15,9 @@ pub(crate) fn encode_response<W: Write>(
     let status = response.status();
     let version = response.version();
     let version_str = serialize_version(version)?;
-    let skip_framing = skip_body
-        || status.is_informational()
+    let skip_framing = status.is_informational()
         || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
-    let send_body = !skip_framing && status != StatusCode::RESET_CONTENT;
+    let send_body = !skip_body && !skip_framing && status != StatusCode::RESET_CONTENT;
     let close_delimited = send_body
         && (request_version == Version::HTTP_10 || version == Version::HTTP_10)
         && matches!(response.body().framing(), BodyFraming::Chunked { .. });
@@ -38,8 +37,19 @@ pub(crate) fn encode_response<W: Write>(
         let framing = encode_body_head(response.body(), &mut writer, true)?;
         encode_body_content(response.body_mut(), &mut writer, framing)?;
     } else {
-        // A 205 still needs explicit zero-length framing.
-        encode_body_head(&empty(), &mut writer, !skip_framing)?;
+        let length = if skip_framing {
+            None
+        } else if status == StatusCode::RESET_CONTENT {
+            Some(0)
+        } else if let BodyFraming::Fixed(length) = response.body().framing() {
+            Some(length)
+        } else {
+            None
+        };
+        if let Some(length) = length {
+            encode_header(&CONTENT_LENGTH, &HeaderValue::from(length), &mut writer)?;
+        }
+        writer.write_all(b"\r\n")?;
     }
     Ok(writer)
 }
@@ -48,6 +58,7 @@ pub(crate) fn encode_response<W: Write>(
 mod tests {
     use super::*;
     use crate::model::header::ACCEPT;
+    use std::io::empty;
     use std::str;
 
     #[test]

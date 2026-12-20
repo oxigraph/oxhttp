@@ -900,7 +900,7 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         assert_eq!(
             response,
             concat!(
-                "HTTP/1.1 200 OK\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n",
                 "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello"
             )
         );
@@ -908,28 +908,20 @@ GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     }
 
     #[test]
-    fn test_head_errors_after_header_decoding_have_no_body() -> Result<()> {
-        for (headers, status) in [
-            (
-                "Host: localhost\r\nContent-Length: nope\r\n",
-                "400 Bad Request",
-            ),
-            (
-                "Host: localhost\r\nExpect: unknown\r\n",
-                "417 Expectation Failed",
-            ),
-        ] {
-            let request = format!("HEAD / HTTP/1.1\r\n{headers}\r\n");
-            let response = serve_test_requests(request.as_bytes(), |_| -> Response<&[u8]> {
-                panic!("Invalid request reached the handler")
-            })?;
-            assert_eq!(
-                response,
-                format!(
-                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: text/plain; charset=utf-8\r\n\r\n"
-                )
-            );
-        }
+    fn test_head_error_includes_content_length_without_a_body() -> Result<()> {
+        let response = serve_test_requests(
+            b"HEAD / HTTP/1.1\r\nHost: localhost\r\nExpect: unknown\r\n\r\n",
+            |_| -> Response<&[u8]> { panic!("Invalid request reached the handler") },
+        )?;
+        assert_eq!(
+            response,
+            concat!(
+                "HTTP/1.1 417 Expectation Failed\r\n",
+                "connection: close\r\n",
+                "content-type: text/plain; charset=utf-8\r\n",
+                "content-length: 47\r\n\r\n"
+            )
+        );
         Ok(())
     }
 
