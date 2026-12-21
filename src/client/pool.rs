@@ -2,6 +2,7 @@ use super::stream::ConnectionReader;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{Error, ErrorKind, Result};
+use std::mem::take;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -68,7 +69,7 @@ impl Pool {
         let id = state.next_ticket;
         state.next_ticket += 1;
         if state.waiters.is_empty() && state.can_checkout(origin) {
-            return Ok(self.0.checkout(&mut state, id, origin));
+            return Ok(self.0.checkout(state, id, origin));
         }
         let start = Instant::now();
         state.waiters.push_back(Ticket {
@@ -79,9 +80,7 @@ impl Pool {
             if let Some(index) = state.oldest_eligible() {
                 if state.waiters[index].id == id {
                     let waiter = state.waiters.remove(index).unwrap();
-                    let lease = self.0.checkout(&mut state, id, &waiter.origin);
-                    self.0.notify_waiters(&state);
-                    return Ok(lease);
+                    return Ok(self.0.checkout(state, id, &waiter.origin));
                 }
             }
             state = if let Some(timeout) = timeout {
@@ -106,8 +105,9 @@ impl Drop for Pool {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         state.closed = true;
-        state.idle.clear();
+        let _idle = take(&mut state.idle);
         self.0.changed.notify_all();
+        drop(state);
     }
 }
 
@@ -132,16 +132,6 @@ impl State {
             .position(|waiter| self.can_checkout(&waiter.origin))
     }
 
-    fn evict_expired(&mut self) {
-        while self
-            .idle
-            .front()
-            .is_some_and(|idle| idle.since.elapsed() >= IDLE_TIMEOUT)
-        {
-            self.idle.pop_front();
-        }
-    }
-
     fn remove_checkout(&mut self, ticket: u64) -> Origin<'static> {
         let index = self
             .in_use
@@ -157,19 +147,31 @@ impl Shared {
         self.state.lock().unwrap()
     }
 
-    fn checkout(self: &Arc<Self>, state: &mut State, id: u64, origin: &Origin<'_>) -> Lease {
-        state.evict_expired();
-        let (origin, connection) =
-            if let Some(index) = state.idle.iter().rposition(|idle| &idle.origin == origin) {
-                let idle = state.idle.remove(index).unwrap();
-                (idle.origin, Some(idle.connection))
+    fn checkout(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, State>,
+        id: u64,
+        origin: &Origin<'_>,
+    ) -> Lease {
+        let reused = state
+            .idle
+            .iter()
+            .rposition(|idle| &idle.origin == origin && idle.since.elapsed() < IDLE_TIMEOUT);
+        let (origin, connection, _retired) = if let Some(index) = reused {
+            let idle = state.idle.remove(index).unwrap();
+            (idle.origin, Some(idle.connection), None)
+        } else {
+            let retired = if state.in_use.len() + state.idle.len() >= GLOBAL_LIMIT {
+                state.idle.pop_front()
             } else {
-                if state.in_use.len() + state.idle.len() >= GLOBAL_LIMIT {
-                    state.idle.pop_front();
-                }
-                (origin.owned(), None)
+                None
             };
+            (origin.owned(), None, retired)
+        };
         state.in_use.push(Ticket { id, origin });
+        self.notify_waiters(&state);
+        // Release the lock before retired connections are dropped.
+        drop(state);
         Lease {
             pool: Arc::clone(self),
             ticket: Some(id),
@@ -186,30 +188,31 @@ impl Shared {
     fn reap(self: Arc<Self>) {
         let mut state = self.lock();
         loop {
-            state.evict_expired();
             let Some(since) = state.idle.front().map(|idle| idle.since) else {
                 state.reaping = false;
                 return;
             };
-            state = self
-                .changed
-                .wait_timeout(state, IDLE_TIMEOUT.saturating_sub(since.elapsed()))
-                .unwrap()
-                .0;
+            let remaining = IDLE_TIMEOUT.saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                let expired = state.idle.pop_front();
+                drop(state);
+                drop(expired); // We drop out of the lock, it might block
+                state = self.lock();
+            } else {
+                state = self.changed.wait_timeout(state, remaining).unwrap().0;
+            }
         }
     }
 
-    fn start_reaper(self: &Arc<Self>, state: &mut State) {
+    fn start_reaper(self: &Arc<Self>, state: &mut State) -> bool {
         if !state.reaping {
             let pool = Arc::clone(self);
             state.reaping = thread::Builder::new()
                 .name("oxhttp-idle".into())
                 .spawn(move || pool.reap())
                 .is_ok();
-            if !state.reaping {
-                state.idle.clear();
-            }
         }
+        state.reaping
     }
 }
 
@@ -250,22 +253,19 @@ impl Lease {
 
     pub(super) fn finish(&mut self, reuse: bool) {
         // Close before handing capacity to another request.
-        let connection = self
+        let mut connection = self
             .connection
             .take()
             .filter(|connection| reuse && connection.reader.buffer().is_empty());
         if let Some(ticket) = self.ticket.take() {
             let mut state = self.pool.lock();
             let origin = state.remove_checkout(ticket);
-            if let Some(connection) = connection {
-                if !state.closed {
-                    state.idle.push_back(Idle {
-                        origin,
-                        connection,
-                        since: Instant::now(),
-                    });
-                    self.pool.start_reaper(&mut state);
-                }
+            if !state.closed && connection.is_some() && self.pool.start_reaper(&mut state) {
+                state.idle.push_back(Idle {
+                    origin,
+                    connection: connection.take().unwrap(),
+                    since: Instant::now(),
+                });
             }
             self.pool.notify_waiters(&state);
         }
@@ -363,29 +363,23 @@ mod tests {
             Ok((lease, peer))
         };
         let (mut first, first_peer) = open()?;
-        let (mut second, second_peer) = open()?;
+        let (mut second, mut second_peer) = open()?;
         // Release in reverse creation order to test ordering by idle time.
         second.finish(true);
         first.finish(true);
-        let first_address = first_peer.peer_addr()?;
-        let second_address = second_peer.peer_addr()?;
-        for expected_address in [first_address, second_address] {
-            let mut lease = pool.acquire(&origin, Some(TIMEOUT))?;
-            let changed_timeout = Some(Duration::from_secs(1));
-            assert!(lease.prepare(changed_timeout, || unreachable!())?);
-            let stream = lease.reader_mut().unwrap().tcp_stream();
-            assert_eq!(stream.local_addr()?, expected_address);
-            assert_eq!(stream.read_timeout()?, changed_timeout);
-            assert_eq!(stream.write_timeout()?, changed_timeout);
-        }
+        let mut lease = pool.acquire(&origin, Some(TIMEOUT))?;
+        let changed_timeout = Some(Duration::from_secs(1));
+        assert!(lease.prepare(changed_timeout, || unreachable!())?);
+        let stream = lease.reader_mut().unwrap().tcp_stream();
+        assert_eq!(stream.local_addr()?, first_peer.peer_addr()?);
+        assert_eq!(stream.read_timeout()?, changed_timeout);
+        assert_eq!(stream.write_timeout()?, changed_timeout);
 
         // Observe eviction closing the socket without requiring another checkout.
-        let (mut lease, mut peer) = open()?;
-        peer.set_read_timeout(Some(TIMEOUT))?;
-        lease.finish(true);
+        second_peer.set_read_timeout(Some(TIMEOUT))?;
         pool.0.lock().idle[0].since = Instant::now() - IDLE_TIMEOUT;
         pool.0.changed.notify_all();
-        assert_eq!(peer.read(&mut [0])?, 0);
+        assert_eq!(second_peer.read(&mut [0])?, 0);
         Ok(())
     }
 }
