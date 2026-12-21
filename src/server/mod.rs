@@ -525,12 +525,12 @@ mod tests {
                 read_continue(client)?;
                 assert_response_with_date(
                     client,
-                    "HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n0005\r\nhello\r\n",
                 )?;
                 client.write_all(b"x")
             },
         )?;
-        assert_eq!(response, "1\r\nx\r\n0\r\n\r\n");
+        assert_eq!(response, "0001\r\nx\r\n0\r\n\r\n");
         Ok(())
     }
 

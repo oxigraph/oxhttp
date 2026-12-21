@@ -125,7 +125,7 @@ mod tests {
             let (mut stream, _) = listener.accept()?;
             stream.set_read_timeout(Some(timeout))?;
             let expected = format!(
-                "POST / HTTP/1.1\r\nhost: {address}\r\naccept-encoding: identity\r\ntransfer-encoding: chunked\r\ntrailer: x-test\r\n\r\nC\r\ntestbodybody\r\n0\r\nx-test: foo\r\n\r\n"
+                "POST / HTTP/1.1\r\nhost: {address}\r\naccept-encoding: identity\r\ntransfer-encoding: chunked\r\ntrailer: x-test\r\n\r\n000C\r\ntestbodybody\r\n0\r\nx-test: foo\r\n\r\n"
             );
             let mut wire = vec![0; expected.len()];
             stream.read_exact(&mut wire)?;
