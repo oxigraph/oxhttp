@@ -101,18 +101,21 @@ pub(crate) fn encode_body_content(
         }
     };
 
-    // Fit a full chunk and its framing in the server's buffered writer.
-    let mut buffer = vec![0; BUFFER_CAPACITY - (usize::BITS as usize / 4 + b"\r\n\r\n".len())];
+    // Fit each framed chunk in the server's buffer and its size in four hex digits.
+    const CHUNK_HEADER_LEN: usize = b"0000\r\n".len();
+    const _: () = assert!(BUFFER_CAPACITY <= u16::MAX as usize);
+    let mut buffer = vec![0; BUFFER_CAPACITY];
     loop {
         // The next read may wait for the peer to receive the headers or a chunk.
         writer.flush()?;
-        let read = body.read(&mut buffer)?;
+        let read = body.read(&mut buffer[CHUNK_HEADER_LEN..BUFFER_CAPACITY - 2])?;
         if read == 0 {
             break;
         }
-        write!(writer, "{read:X}\r\n")?;
-        writer.write_all(&buffer[..read])?;
-        writer.write_all(b"\r\n")?;
+        write!(&mut buffer[..CHUNK_HEADER_LEN], "{read:04X}\r\n")?;
+        let end = CHUNK_HEADER_LEN + read;
+        buffer[end..end + 2].copy_from_slice(b"\r\n");
+        writer.write_all(&buffer[..end + 2])?;
     }
     let BodyFraming::Chunked { trailers } = body.framing() else {
         return Err(invalid_input_error("Body framing changed during encoding"));
