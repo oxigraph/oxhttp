@@ -135,14 +135,24 @@ impl ConnectionReader {
 ))]
 impl Drop for ConnectionReader {
     fn drop(&mut self) {
-        if let Self::Tls(reader) = self {
-            let stream = reader.get_mut();
-            // Pool eviction can drop connections while holding the pool lock.
-            // Let's avoid blocking the client for that
-            if stream.get_ref().set_nonblocking(true).is_ok() {
+        const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+        let Self::Tls(reader) = self else { return };
+        let stream = reader.get_mut();
+        let socket = stream.get_ref();
+        if socket.set_nonblocking(false).is_err() {
+            return;
+        }
+        #[cfg(feature = "native-tls")]
+        {
+            // Native backends can also perform reads during shutdown.
+            if socket.set_write_timeout(Some(SHUTDOWN_TIMEOUT)).is_ok()
+                && socket.set_read_timeout(Some(SHUTDOWN_TIMEOUT)).is_ok()
+            {
                 let _ = stream.shutdown();
             }
         }
+        #[cfg(not(feature = "native-tls"))]
+        let _ = stream.shutdown(SHUTDOWN_TIMEOUT);
     }
 }
 

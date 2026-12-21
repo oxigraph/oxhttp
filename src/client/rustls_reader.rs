@@ -1,6 +1,7 @@
 use crate::utils::invalid_data_error;
 use std::io::{ErrorKind, Read, Result, Write};
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 type RustlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
@@ -22,15 +23,24 @@ impl RustlsReader {
         self.stream.get_ref()
     }
 
-    pub(super) fn shutdown(&mut self) -> Result<()> {
+    pub(super) fn shutdown(&mut self, timeout: Duration) -> Result<()> {
         let rustls::StreamOwned { conn, sock } = &mut self.stream;
         if conn.is_handshaking() {
             return Ok(());
         }
+        let deadline = Instant::now() + timeout;
         conn.send_close_notify();
         while conn.wants_write() {
-            if conn.write_tls(sock)? == 0 {
-                break;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            sock.set_write_timeout(Some(remaining))?;
+            match conn.write_tls(sock) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(())
