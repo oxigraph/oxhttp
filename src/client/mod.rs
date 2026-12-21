@@ -8,6 +8,7 @@ mod encoder;
 mod hsts;
 mod pool;
 mod redirect;
+mod referrer;
 #[cfg(all(
     not(feature = "native-tls"),
     any(
@@ -25,6 +26,7 @@ use self::decoder::decode_response;
 use self::hsts::Hsts;
 use self::pool::{Lease, Origin, Pool};
 use self::redirect::{is_redirect, RedirectBody};
+use self::referrer::Referrer;
 use self::stream::ConnectionReader;
 use self::upload::send_request;
 use crate::io::decoder::has_connection_token;
@@ -202,6 +204,10 @@ impl Client {
     }
 
     /// Sends a request and returns its response with a streaming body.
+    ///
+    /// A supplied `Referer` uses the strict-origin-when-cross-origin policy by default.
+    /// Redirect responses can set the policy for subsequent requests with `Referrer-Policy`.
+    /// HTTPS referrers are always omitted from unsecured HTTP requests.
     pub fn request(
         &self,
         request: Request<impl BodySource>,
@@ -217,13 +223,16 @@ impl Client {
             parts.headers.entry(AUTHORIZATION).or_insert(value);
         }
         parts.uri = self.hsts.upgrade(parts.uri)?;
+        let mut referrer = Referrer::new(&mut parts);
         let mut body = Some(RedirectBody::new(body, self.redirection_limit > 0));
         let mut redirects_left = self.redirection_limit;
         let mut empty = std::io::empty();
         loop {
-            let request_body: &mut dyn BodySource = match &mut body {
-                Some(body) => body,
-                None => &mut empty,
+            referrer.apply(&mut parts);
+            let request_body: &mut dyn BodySource = if let Some(body) = &mut body {
+                body
+            } else {
+                &mut empty
             };
             let mut request = Request::from_parts(parts, request_body);
             let response = self.single_request(&mut request)?;
@@ -251,6 +260,7 @@ impl Client {
                 )));
             }
             redirects_left -= 1;
+            referrer.update_policy(response.headers());
             (parts, _) = request.into_parts();
             let uri = self.hsts.upgrade(uri)?;
             if Origin::from_uri(&parts.uri)? != Origin::from_uri(&uri)? {
@@ -632,6 +642,7 @@ fn join_urls(base: &Uri, relative: &str) -> Result<Uri> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::header::REFERER;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -972,11 +983,11 @@ mod tests {
     }
 
     #[test]
-    fn credentials_stay_on_the_original_origin() -> Result<()> {
+    fn cross_origin_redirect_drops_credentials_and_keeps_referer() -> Result<()> {
         let origin = TcpListener::bind("127.0.0.1:0")?;
         let target = TcpListener::bind("127.0.0.1:0")?;
         let address = origin.local_addr()?;
-        let uri = format!("http://Aladdin:open%20sesame@{address}/");
+        let uri = format!("http://Aladdin:open%20sesame@{address}/start/page");
         let target_address = target.local_addr()?;
         let cookie = "session=test";
         let credentials = [
@@ -985,18 +996,29 @@ mod tests {
         ];
         let server = thread::spawn(move || -> Result<()> {
             let mut read = accept(&origin)?;
-            for location in ["/private".to_owned(), format!("http://{target_address}/")] {
+            for (location, policy, referrer_path) in [
+                (
+                    "/private".to_owned(),
+                    "origin, future-policy",
+                    "start/source",
+                ),
+                (format!("http://{target_address}/"), "unsafe-url", ""),
+            ] {
                 let head = read_head(&mut read)?;
+                assert!(head.contains(&format!(
+                    "\r\nreferer: http://{address}/{referrer_path}\r\n"
+                )));
                 for (name, value) in credentials {
                     assert!(head.contains(&format!("\r\n{name}: {value}\r\n")));
                 }
                 write!(
                     read.get_mut(),
-                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nReferrer-Policy: no-referrer\r\nReferrer-Policy: {policy}\r\nContent-Length: 0\r\n\r\n"
                 )?;
             }
             let mut read = accept(&target)?;
             let head = read_head(&mut read)?;
+            assert!(head.contains(&format!("\r\nreferer: http://{address}/\r\n")));
             for (name, _) in credentials {
                 assert!(!head.contains(&format!("\r\n{name}:")));
             }
@@ -1006,6 +1028,9 @@ mod tests {
         request
             .headers_mut()
             .insert(COOKIE, HeaderValue::from_static(cookie));
+        request
+            .headers_mut()
+            .insert(REFERER, HeaderValue::from_static("source#fragment"));
         let response = Client::new()
             .with_global_timeout(TIMEOUT)
             .with_redirection_limit(2)
