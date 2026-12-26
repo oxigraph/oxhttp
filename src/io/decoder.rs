@@ -7,6 +7,7 @@ use std::cmp::min;
 use std::io::{BufRead, Error, ErrorKind, Read, Result, Take};
 
 pub(crate) const DEFAULT_SIZE: usize = 1024;
+pub(crate) const MAX_HEADERS: usize = 128;
 const MAX_HEADER_SIZE: u64 = 8 * 1024;
 
 pub(crate) fn read_header_bytes_into(reader: impl BufRead, buffer: &mut Vec<u8>) -> Result<()> {
@@ -338,7 +339,7 @@ impl ChunkedDecoder {
                         break; // end of buffer
                     }
                 }
-                let mut trailers = [httparse::EMPTY_HEADER; DEFAULT_SIZE];
+                let mut trailers = [httparse::EMPTY_HEADER; MAX_HEADERS];
                 let httparse::Status::Complete((read, parsed_trailers)) =
                     httparse::parse_headers(&self.buffer[1..], &mut trailers)
                         .map_err(invalid_data_error)?
