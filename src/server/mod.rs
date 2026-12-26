@@ -286,17 +286,15 @@ fn accept_request<B: BodySource>(
             .extensions_mut()
             .insert(ConnectionWatch(Arc::downgrade(&writer)));
         let response = on_request(request);
-        let status = response.status().as_u16();
-        let response = (200..600).contains(&status).then_some(response);
         if let Some(pending) = pending_continue {
             pending.before_response(&writer)?;
         }
-        let Some(response) = response else {
+        if !(200..600).contains(&response.status().as_u16()) {
             let mut response = Response::new(std::io::empty());
             *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
             write_response(&writer, response, server, request_version, skip_body, true)?;
             return writer.shutdown(Shutdown::Write);
-        };
+        }
         let next_reader = returned_reader
             .filter(|_| {
                 response.version() != Version::HTTP_10

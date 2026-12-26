@@ -241,7 +241,6 @@ pub(crate) fn split_token_or_quoted_string(input: &[u8]) -> Option<(Cow<'_, [u8]
 /// Tracks chunk framing as bytes arrive from a caller-supplied reader.
 pub(crate) struct ChunkedDecoder {
     buffer: Vec<u8>,
-    is_start: bool,
     chunk_position: usize,
     chunk_size: usize,
     trailers: Option<HeaderMap>,
@@ -251,7 +250,6 @@ impl ChunkedDecoder {
     pub(crate) fn new() -> Self {
         Self {
             buffer: Vec::with_capacity(DEFAULT_SIZE),
-            is_start: true,
             chunk_position: 0,
             chunk_size: 0,
             trailers: None,
@@ -291,11 +289,10 @@ impl ChunkedDecoder {
                 return Ok(size);
             }
 
-            if self.is_start {
-                self.is_start = false;
-            } else if self.trailers.is_some() {
+            if self.trailers.is_some() {
                 return Ok(0); // We already read the trailers, it means we have finished reading
-            } else {
+            }
+            if self.chunk_size != 0 {
                 // chunk end
                 self.buffer.clear();
                 reader.take(2).read_until(b'\n', &mut self.buffer)?;
