@@ -60,7 +60,7 @@ pub(crate) fn encode_response<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::header::ACCEPT;
+    use crate::model::header::{ACCEPT, TRAILER};
     use std::io::empty;
     use std::str;
 

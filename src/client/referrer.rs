@@ -1,7 +1,7 @@
 use crate::io::decoder::comma_separated_header_values;
 use crate::model::header::{REFERER, REFERRER_POLICY};
+use crate::model::request::Parts;
 use crate::model::{HeaderMap, HeaderValue, Uri};
-use http::request::Parts;
 use url::{Host, Url};
 
 pub(super) struct Referrer {

@@ -1,8 +1,8 @@
 use codspeed_criterion_compat::{criterion_group, criterion_main, Criterion};
-use http::{HeaderMap, HeaderValue};
 use oxhttp::client::Client;
 use oxhttp::model::{
-    BodyFraming, BodySource, ReceivedRequestBody, Request, Response, StatusCode, Uri,
+    BodyFraming, BodySource, HeaderMap, HeaderValue, ReceivedRequestBody, Request, Response,
+    StatusCode, Uri,
 };
 use oxhttp::server::Server;
 use std::cmp::min;

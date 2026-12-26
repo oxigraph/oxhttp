@@ -213,11 +213,7 @@ impl BodyReader {
                 if read_failed {
                     return None;
                 }
-                let mut buffered = reader.buffer();
-                let len = buffered.len();
-                let mut discard = [0; 4096];
-                while decoder.read(&mut buffered, &mut discard).ok()? != 0 {}
-                let consumed = len - buffered.len();
+                let consumed = decoder.discard_buffered(reader.buffer()).ok()?;
                 reader.consume(consumed);
                 Some(reader)
             }

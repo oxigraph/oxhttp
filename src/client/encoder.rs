@@ -53,7 +53,7 @@ mod tests {
     use super::*;
     use crate::client::Client;
     use crate::io::encoder::encode_body_content;
-    use crate::model::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE};
+    use crate::model::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, TRAILER};
     use crate::model::{BodyFraming, HeaderMap, HeaderValue, StatusCode, Version};
     use std::io::{empty, Cursor, ErrorKind, Read, Write};
     use std::net::{Ipv4Addr, TcpListener};

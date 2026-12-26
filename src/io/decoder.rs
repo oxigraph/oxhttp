@@ -26,15 +26,16 @@ pub(crate) fn read_header_bytes_into(reader: impl BufRead, buffer: &mut Vec<u8>)
                 },
             ));
         }
-        // We normalize line ends to plain \n
-        if buffer.ends_with(b"\r\n") {
-            buffer.pop();
-            buffer.pop();
-            buffer.push(b'\n')
-        }
+        normalize_line_end(buffer);
         if buffer.ends_with(b"\n\n") {
             return Ok(());
         }
+    }
+}
+
+fn normalize_line_end(buffer: &mut Vec<u8>) {
+    if buffer.ends_with(b"\r\n") {
+        buffer.remove(buffer.len() - 2);
     }
 }
 
@@ -262,6 +263,14 @@ impl ChunkedDecoder {
         self.trailers.as_ref()
     }
 
+    /// Returns how many buffered bytes belong to the rest of the body.
+    pub(crate) fn discard_buffered(&mut self, mut buffered: &[u8]) -> Result<usize> {
+        let len = buffered.len();
+        let mut discard = [0; 4096];
+        while self.read(&mut buffered, &mut discard)? != 0 {}
+        Ok(len - buffered.len())
+    }
+
     pub(crate) fn read(&mut self, reader: &mut impl BufRead, buf: &mut [u8]) -> Result<usize> {
         loop {
             // In case we still have data
@@ -327,11 +336,7 @@ impl ChunkedDecoder {
                         return Err(invalid_data_error("The trailers size must fit in 8kb"));
                     }
 
-                    if self.buffer.ends_with(b"\r\n") {
-                        self.buffer.pop();
-                        self.buffer.pop();
-                        self.buffer.push(b'\n')
-                    }
+                    normalize_line_end(&mut self.buffer);
                     if self.buffer.ends_with(b"\n\n") {
                         break; // end of buffer
                     }

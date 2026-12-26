@@ -24,7 +24,7 @@ mod upload;
 
 use self::decoder::decode_response;
 use self::hsts::Hsts;
-use self::pool::{Lease, Origin, Pool};
+use self::pool::{Origin, Pool};
 use self::redirect::{is_redirect, RedirectBody};
 use self::referrer::Referrer;
 use self::stream::ConnectionReader;
@@ -39,12 +39,11 @@ use crate::model::header::{
 use crate::model::uri::Scheme;
 use crate::model::{
     BodyFraming, BodySource, HeaderValue, Method, ReceivedResponseBody, Request, Response,
-    StatusCode, Uri,
+    StatusCode, Uri, Version,
 };
 use crate::utils::{invalid_data_error, invalid_input_error, unsupported_error};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use http::Version;
 #[cfg(feature = "native-tls")]
 use native_tls::TlsConnector;
 use percent_encoding::percent_decode_str;
@@ -143,7 +142,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 /// and keeps them in memory for the lifetime of the client.
 ///
 /// ```
-/// use http::header::CONTENT_TYPE;
+/// use oxhttp::model::header::CONTENT_TYPE;
 /// use oxhttp::model::{HeaderName, Method, Request, StatusCode};
 /// use oxhttp::Client;
 /// use std::io::Read;
@@ -354,7 +353,10 @@ impl Client {
                 && !retried
                 && request.method().is_idempotent()
                 && matches!(request.body().framing(), BodyFraming::Fixed(0));
-            let result = self.send_on_connection(request, lease, keep_alive);
+            let sent = send_request(request, lease.reader_mut().unwrap(), self.timeout);
+            let result = sent.and_then(|(head, finished)| {
+                decode_response(head, lease, request.method(), keep_alive && finished)
+            });
             if retry
                 && result.as_ref().is_err_and(|error| {
                     matches!(
@@ -372,16 +374,6 @@ impl Client {
                 return result;
             }
         }
-    }
-
-    fn send_on_connection(
-        &self,
-        request: &mut Request<impl BodySource>,
-        mut lease: Lease,
-        keep_alive: bool,
-    ) -> Result<Response<ReceivedResponseBody>> {
-        let (head, finished) = send_request(request, lease.reader_mut().unwrap(), self.timeout)?;
-        decode_response(head, lease, request.method(), keep_alive && finished)
     }
 
     fn open_connection(&self, origin: &Origin<'_>) -> Result<ConnectionReader> {
@@ -636,7 +628,7 @@ fn join_urls(base: &Uri, relative: &str) -> Result<Uri> {
     if !target.username().is_empty() || target.password().is_some() {
         return Err(invalid_data_error("Redirect URL contains credentials"));
     }
-    Uri::try_from(target.to_string()).map_err(invalid_data_error)
+    Uri::try_from(String::from(target)).map_err(invalid_data_error)
 }
 
 #[cfg(test)]
