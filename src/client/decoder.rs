@@ -2,7 +2,7 @@ use super::body::ReceivedResponseBody;
 use super::pool::Lease;
 use crate::io::decoder::{
     decode_headers, has_connection_token, read_header_bytes_into, validate_transfer_encoding,
-    DEFAULT_SIZE,
+    MAX_HEADERS,
 };
 use crate::model::{Method, Response, StatusCode, Version};
 use crate::utils::{invalid_data_error, unsupported_error};
@@ -16,7 +16,7 @@ pub(super) fn read_response_head(
 ) -> Result<http::response::Parts> {
     loop {
         read_header_bytes_into(&mut *reader, buffer)?;
-        let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
+        let mut headers = [MaybeUninit::uninit(); MAX_HEADERS];
         let mut parsed = httparse::Response::new(&mut []);
         if ParserConfig::default()
             .parse_response_with_uninit_headers(&mut parsed, buffer, &mut headers)

@@ -1,6 +1,6 @@
 use super::body::ReceivedRequestBody;
 use crate::io::decoder::{
-    decode_headers, read_header_bytes_into, validate_transfer_encoding, DEFAULT_SIZE,
+    decode_headers, read_header_bytes_into, validate_transfer_encoding, MAX_HEADERS,
 };
 use crate::model::header::HOST;
 use crate::model::uri::{Authority, Scheme};
@@ -19,7 +19,7 @@ pub(super) fn decode_request_headers(
 ) -> Result<Request<()>> {
     buffer.clear();
     read_header_bytes_into(reader, buffer)?;
-    let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
+    let mut headers = [MaybeUninit::uninit(); MAX_HEADERS];
     let mut parsed_request = httparse::Request::new(&mut []);
     if ParserConfig::default()
         .parse_request_with_uninit_headers(&mut parsed_request, buffer, &mut headers)
