@@ -189,8 +189,8 @@ pub(crate) fn serialize_version(version: Version) -> Result<&'static str> {
     match version {
         Version::HTTP_10 => Ok("HTTP/1.0"),
         Version::HTTP_11 => Ok("HTTP/1.1"),
-        _ => Err(invalid_input_error(
-            "HTTP version {version:?} is not supported",
-        )),
+        _ => Err(invalid_input_error(format!(
+            "HTTP version {version:?} is not supported"
+        ))),
     }
 }

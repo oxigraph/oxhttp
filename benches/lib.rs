@@ -6,24 +6,17 @@ use oxhttp::model::{
 };
 use oxhttp::server::Server;
 use std::cmp::min;
-use std::collections::HashSet;
 use std::io::{self, Cursor, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::{Mutex, OnceLock};
 
-fn spawn_server_once<B: BodySource>(
+fn spawn_server<B: BodySource>(
     on_request: impl Fn(Request<ReceivedRequestBody>) -> Response<B> + Send + Sync + 'static,
     port: u16,
 ) -> Uri {
-    static SERVERS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-    let mut servers = SERVERS.get_or_init(Mutex::default).lock().unwrap();
-    if !servers.contains(&port) {
-        Server::new(on_request)
-            .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
-            .spawn()
-            .unwrap();
-        servers.insert(port);
-    }
+    Server::new(on_request)
+        .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        .spawn()
+        .unwrap();
     Uri::try_from(format!("http://localhost:{port}")).unwrap()
 }
 
@@ -31,7 +24,7 @@ fn client_server_no_body(c: &mut Criterion) {
     let client = Client::new();
 
     c.bench_function("client_server_no_body", |b| {
-        let uri = spawn_server_once(|_| Response::builder().body(io::empty()).unwrap(), 3456);
+        let uri = spawn_server(|_| Response::builder().body(io::empty()).unwrap(), 3456);
         b.iter(|| {
             client
                 .request(
@@ -50,7 +43,7 @@ fn client_server_fixed_body(c: &mut Criterion) {
     let body = vec![16u8; 65536];
 
     c.bench_function("client_server_fixed_body", |b| {
-        let uri = spawn_server_once(
+        let uri = spawn_server(
             |request| {
                 let body = request.into_body().to_vec().unwrap();
                 Response::builder().body(Cursor::new(body)).unwrap()
@@ -74,7 +67,7 @@ fn client_server_fixed_body(c: &mut Criterion) {
 
 fn client_server_chunked_body(c: &mut Criterion) {
     c.bench_function("client_server_chunked_body", |b| {
-        let uri = spawn_server_once(
+        let uri = spawn_server(
             |mut request| {
                 let mut body = Vec::new();
                 request.body_mut().read_to_end(&mut body).unwrap();
@@ -100,7 +93,7 @@ fn client_server_chunked_body(c: &mut Criterion) {
 
 fn client_server_keep_alive(c: &mut Criterion) {
     c.bench_function("client_server_keep_alive", |b| {
-        let uri = spawn_server_once(
+        let uri = spawn_server(
             |_| {
                 Response::builder()
                     .status(StatusCode::NO_CONTENT)
