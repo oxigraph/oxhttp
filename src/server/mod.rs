@@ -6,7 +6,7 @@ pub(crate) mod encoder;
 
 use self::decoder::{decode_request_body, decode_request_headers};
 use self::encoder::encode_response;
-use crate::io::decoder::{comma_separated_header_values, has_connection_token};
+use crate::io::decoder::{comma_separated_header_values, has_connection_token, DEFAULT_SIZE};
 use crate::io::BUFFER_CAPACITY;
 use crate::model::header::{InvalidHeaderValue, CONTENT_TYPE, DATE, EXPECT, SERVER};
 use crate::model::{
@@ -138,57 +138,53 @@ impl Server {
         let connection_limit = self
             .max_concurrent_connections
             .map(|limit| Arc::new(ConnectionLimit::new(limit)));
-        let listener_threads = listeners
-                .into_iter()
-                .map(|(listener_addr, listener)| {
-                    let thread_name = format!("{listener_addr}: listener thread of OxHTTP");
-                    let connection_limit = connection_limit.clone();
-                    let serve_connection = Arc::clone(&self.serve_connection);
-                    let server = self.server.clone();
-                    ThreadBuilder::new().name(thread_name).spawn(move || {
-                        for stream in listener.incoming() {
-                            match stream {
-                                Ok(stream) => {
-                                    let peer_addr = match stream.peer_addr() {
-                                        Ok(peer) => peer,
-                                        Err(error) => {
-                                            eprintln!("OxHTTP TCP error when attempting to get the peer address: {error}");
-                                            continue;
-                                        }
-                                    };
-                                    if let Err(error) = stream.set_nodelay(true) {
-                                        eprintln!("OxHTTP TCP error when attempting to set the TCP_NODELAY option: {error}");
-                                    }
-                                    let thread_name = format!("{peer_addr}: responding thread of OxHTTP");
-                                    let permit = connection_limit.as_ref().map(ConnectionLimit::acquire);
-                                    let serve_connection = Arc::clone(&serve_connection);
-                                    let server = server.clone();
-                                    if let Err(error) = ThreadBuilder::new().name(thread_name).spawn(
-                                        move || {
-                                            let _permit = permit;
-                                            if let Err(error) =
-                                                serve_connection(stream, timeout, server.as_ref())
-                                            {
-                                                eprintln!(
-                                                    "OxHTTP TCP error when writing response to {peer_addr}: {error}"
-                                                )
-                                            }
-                                        }
-                                    ) {
-                                        eprintln!("OxHTTP thread spawn error: {error}");
-                                    }
-                                }
-                                Err(error) => {
-                                    eprintln!("OxHTTP TCP error when opening stream: {error}");
-                                }
-                            }
+        let mut threads = Vec::with_capacity(listeners.len());
+        for (listener_addr, listener) in listeners {
+            let thread_name = format!("{listener_addr}: listener thread of OxHTTP");
+            let connection_limit = connection_limit.clone();
+            let serve_connection = Arc::clone(&self.serve_connection);
+            let server = self.server.clone();
+            threads.push(ThreadBuilder::new().name(thread_name).spawn(move || {
+                for stream in listener.incoming() {
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            eprintln!("OxHTTP TCP error when opening stream: {error}");
+                            continue;
                         }
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-        Ok(ListeningServer {
-            threads: listener_threads,
-        })
+                    };
+                    let peer_addr = match stream.peer_addr() {
+                        Ok(peer) => peer,
+                        Err(error) => {
+                            eprintln!(
+                                "OxHTTP TCP error when attempting to get the peer address: {error}"
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(error) = stream.set_nodelay(true) {
+                        eprintln!(
+                            "OxHTTP TCP error when attempting to set the TCP_NODELAY option: {error}"
+                        );
+                    }
+                    let thread_name = format!("{peer_addr}: responding thread of OxHTTP");
+                    let permit = connection_limit.as_ref().map(ConnectionLimit::acquire);
+                    let serve_connection = Arc::clone(&serve_connection);
+                    let server = server.clone();
+                    if let Err(error) = ThreadBuilder::new().name(thread_name).spawn(move || {
+                        let _permit = permit;
+                        if let Err(error) = serve_connection(stream, timeout, server.as_ref()) {
+                            eprintln!(
+                                "OxHTTP TCP error when writing response to {peer_addr}: {error}"
+                            );
+                        }
+                    }) {
+                        eprintln!("OxHTTP thread spawn error: {error}");
+                    }
+                }
+            })?);
+        }
+        Ok(ListeningServer { threads })
     }
 }
 
@@ -223,8 +219,9 @@ fn accept_request<B: BodySource>(
     stream.set_write_timeout(timeout)?;
     let writer = Arc::new(stream.try_clone()?);
     let mut reader = BufReader::with_capacity(BUFFER_CAPACITY, stream);
+    let mut header_buffer = Vec::with_capacity(DEFAULT_SIZE);
     loop {
-        let request = match decode_request_headers(&mut reader) {
+        let request = match decode_request_headers(&mut reader, &mut header_buffer) {
             Ok(request) => request,
             Err(error) => {
                 return if error.kind() == ErrorKind::ConnectionAborted {

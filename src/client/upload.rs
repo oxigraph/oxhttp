@@ -6,8 +6,8 @@ use crate::io::decoder::{has_connection_token, DEFAULT_SIZE};
 use crate::io::encoder::{encode_body_content, BodyEncoding};
 use crate::io::BUFFER_CAPACITY;
 use crate::model::header::LOCATION;
+use crate::model::response::Parts;
 use crate::model::{BodySource, Request};
-use http::response::Parts;
 use std::io::{BufWriter, ErrorKind, Result, Write};
 use std::time::{Duration, Instant};
 

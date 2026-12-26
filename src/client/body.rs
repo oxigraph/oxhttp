@@ -227,23 +227,16 @@ impl BodyReader {
             return;
         };
         // Discarding a body must not block on the connection.
-        let mut buffered = reader.buffer();
+        let buffered = reader.buffer();
         let drained = match &mut self.framing {
             Framing::Fixed { remaining, .. } => *remaining == buffered.len() as u64,
-            Framing::Chunked(decoder) => {
-                let mut discard = [0; 4096];
-                loop {
-                    match decoder.read(&mut buffered, &mut discard) {
-                        Ok(0) => break buffered.is_empty(),
-                        Ok(_) => {}
-                        Err(_) => break false,
-                    }
-                }
-            }
+            Framing::Chunked(decoder) => decoder
+                .discard_buffered(buffered)
+                .is_ok_and(|consumed| consumed == buffered.len()),
             Framing::UntilClose => false,
         };
         if drained {
-            reader.consume(reader.buffer().len());
+            reader.consume(buffered.len());
         }
         self.lease.finish(drained);
     }

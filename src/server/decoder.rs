@@ -13,14 +13,16 @@ use std::net::{Ipv6Addr, TcpStream};
 use std::str::FromStr;
 use std::sync::Arc;
 
-pub(super) fn decode_request_headers(reader: &mut impl BufRead) -> Result<Request<()>> {
-    // Let's read the headers
-    let mut buffer = Vec::with_capacity(DEFAULT_SIZE);
-    read_header_bytes_into(reader, &mut buffer)?;
+pub(super) fn decode_request_headers(
+    reader: &mut impl BufRead,
+    buffer: &mut Vec<u8>,
+) -> Result<Request<()>> {
+    buffer.clear();
+    read_header_bytes_into(reader, buffer)?;
     let mut headers = [MaybeUninit::uninit(); DEFAULT_SIZE];
     let mut parsed_request = httparse::Request::new(&mut []);
     if ParserConfig::default()
-        .parse_request_with_uninit_headers(&mut parsed_request, &buffer, &mut headers)
+        .parse_request_with_uninit_headers(&mut parsed_request, buffer, &mut headers)
         .map_err(invalid_data_error)?
         .is_partial()
     {
@@ -152,6 +154,10 @@ mod tests {
     use crate::model::HeaderName;
     use std::io::{ErrorKind, Write};
     use std::net::{Ipv4Addr, TcpListener};
+
+    fn decode_request_headers(reader: &mut impl BufRead) -> Result<Request<()>> {
+        super::decode_request_headers(reader, &mut Vec::new())
+    }
 
     fn decode_request_body(
         request: Request<()>,
